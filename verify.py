@@ -21,6 +21,7 @@ from engine import (B31G_METHODS, WORKFLOWS, abaqus_shell_deck, b31g_allowable_l
 
 HERE = Path(__file__).resolve().parent
 SYNTHETIC = HERE / "fixtures" / "synthetic-matched-tank.xlsx"
+TEMPLATE = HERE / "fixtures" / "synthetic-template-tank.xlsx"
 B31G_FIXTURES = HERE / "fixtures" / "b31g"
 COURSES = ("course,height_mm,yield_mpa,tensile_mpa,joint_efficiency,corrosion_allowance_mm\n"
            "1,2500,250,400,0.85,1.5\n2,2500,250,400,0.85,1.5\n3,2500,250,400,0.85,1.5")
@@ -96,8 +97,59 @@ def verify_tank_thickness():
     raises(tank_design, "T-1", 20, 1.0, 7600, COURSES)                    # above shell height
     raises(tank_design, "T-1", 20, 1.0, None, COURSES.replace("0.85", "1.2", 1))   # E > 1
     raises(tank_design, "T-1", 20, 1.0, None, COURSES.replace("250,400", "450,400", 1))  # T < Y
-    raises(tank_design, "T-1", 20, 1.0, None, COURSES.rsplit("\n", 1)[0])           # two courses
     raises(tank_design, "T-1", 0, 1.0, None, COURSES)                                # zero diameter
+    # Five 2,500 mm courses filled to 12.5 m. Courses 1-2 use S = 171.6 MPa and courses 3-5 use 188.8 MPa:
+    #   4.9*20*(12.5-0.3)/(171.6*0.85) = 8.196901, 4.9*20*9.7/145.86 = 6.517208,
+    #   4.9*20*7.2/(188.8*0.85) = 4.396810, 4.9*20*4.7/160.48 = 2.870140, 4.9*20*2.2/160.48 = 1.343470 -> 2.5
+    five = COURSES + "".join(f"\n{course},2500,250,400,0.85,1.5" for course in (4, 5))
+    rows = tank_thickness(tank_design("T-5", 20, 1.0, None, five))
+    for row, (stress, t_min) in zip(rows, ((171.6, 8.196901), (171.6, 6.517208), (188.8, 4.396810),
+                                           (188.8, 2.870140), (188.8, 2.5)), strict=True):
+        close(row[7], stress)
+        close(row[12], t_min, 1e-6)
+    one = tank_thickness(tank_design("T-1", 20, 1.0, None, COURSES.split("\n2,")[0]))
+    close(one[0][11], 4.9 * 20 * 2.2 / (171.6 * 0.85), 1e-9)                    # single course keeps the 0.80Y basis
+    assert one[0][12] == 2.5
+    # The three-course survey combines with a taller design record. A design missing a surveyed course is rejected.
+    history, _, _ = tank_workbook(SYNTHETIC, ZERO)
+    survey_id = tank_survey_equipment_id(SYNTHETIC)
+    _, locations, _ = tank_assessment(history, tank_design(survey_id, 20, 1.0, None, five), survey_id)
+    assert len(locations) == 24 and {row[3] for row in locations if row[0] == 3} == {rows[2][12]}
+    raises(tank_assessment, history, tank_design(survey_id, 20, 1.0, None, COURSES.rsplit("\n", 1)[0]), survey_id)
+    raises(tank_design, "T-1", 20, 1.0, None, COURSES.split("\n1,")[0])             # no courses
+    raises(tank_design, "T-1", 20, 1.0, None, COURSES.replace("\n3,", "\n4,"))      # numbering gap
+    raises(tank_design, "T-1", 20, 1.0, None, COURSES.split("\n")[0] + "".join(
+        f"\n{course},500,250,400,0.85,0" for course in range(1, 22)))                # 21 courses
+    # Product stress factors against rows of API 653 Table 4.1 (lbf/in², table rounded to 100).
+    psi = 145.0377
+    for y, t, lower, upper in ((30000, 55000, 23600, 26000), (36000, 58000, 24900, 27400),
+                               (38000, 70000, 30000, 33000)):
+        rows = tank_thickness(tank_design("T", 20, 1, None, COURSES.replace("250,400", f"{y / psi},{t / psi}")))
+        assert all(abs(row[7] * psi - limit) <= 50 for row, limit in zip(rows, (lower, lower, upper)))
+    # A537 Class 2 (T = 80,000 lbf/in²) sits on the tensile cap. WallScope caps T at 550 MPa, 0.3% below
+    # 80,000 lbf/in² (551.6 MPa), so S falls about 100 lbf/in² under the table. Confirm the SI cap in the edition used.
+    rows = tank_thickness(tank_design("T", 20, 1, None, COURSES.replace("250,400", f"{60000 / psi},{80000 / psi}")))
+    assert all(0 < limit - row[7] * psi < 0.005 * limit for row, limit in zip(rows, (34300, 34300, 37800)))
+    assert "capped at 550 MPa" in rows[0][8]
+
+
+def verify_template_layout():
+    """Template-layout design sheet: the hand-worked case above, fill to the top assumed, IDs from labels."""
+    design = tank_design_from_workbook(TEMPLATE)
+    assert design["source"].startswith("API 653 - tmin") and design["warnings"] == []
+    assert design["equipment_id"] == tank_survey_equipment_id(TEMPLATE) == "ST-02 | Synthetic Template Tank"
+    assert design["liquid_level_assumed"] and design["liquid_level_mm"] == 7500
+    rows = tank_thickness(design)
+    for row, expected, saved in zip(rows, (4.837515, 3.157823, 2.5), design["saved_limits"]):
+        close(row[12], expected, 1e-6)
+        assert abs(row[11] - design["reference_t_min"][row[0]]) < 1e-5     # unfloored formula value
+        close(saved, row[11] + 1.5, 1e-6)                                  # template adds CA to its saved limit
+    history, _, _ = tank_workbook(TEMPLATE, ZERO)
+    assert tank_assessment(history, design, tank_survey_equipment_id(TEMPLATE))[1] is not None
+    # A recorded confirmation combines mismatched records and is carried in the gate text.
+    _, locations, gate = tank_assessment(history, design, "ST-02 | Other Name", "Asset register 2024-031")
+    assert locations is not None and gate.startswith("Combined on recorded confirmation") and "2024-031" in gate
+    assert tank_assessment(history, design, "ST-02 | Other Name", "  ")[1] is None   # blank evidence is not evidence
 
 
 def verify_synthetic_workbook():
@@ -317,6 +369,13 @@ def verify_part5():
     close(level2["rsf"], .7659, 1e-4)
     close(level2["assessment_mawp"], 486.683, 1e-4)
     assert level2["status"].startswith("Reduced MAWP is below")
+    # The governing subsection need not be centered on a reading. Symmetric widening about each station
+    # found RSF 0.7204 over 1-27 for this profile. The governing subsection is 19-27.
+    uncentered = "position,thickness\n" + "\n".join(f"{2 * i},{t}" for i, t in enumerate(
+        (1, .25, .89, .55, .78, .84, .67, .91, .8, .99, .27, .37, .28, .3, .97, .86, .82, .41, .86, .56, 1)))
+    window = part5_local_thin_area(2, *PART5_LEVEL2, profile=uncentered)["window"]
+    assert (window["start"], window["end"], window["center"]) == (19, 27, 20)
+    close(window["rsf"], .68663, 1e-5)
     for index, value, expected in ((5, 400, "Circumferential"), (6, 100, "Distance"), (12, 4, "Remaining ligament")):
         args = list(PART5_LEVEL1)
         args[index] = value
@@ -547,6 +606,19 @@ def verify_original_workbook(path):
     assert combined is None and "different equipment" in gate
     assert len(rows) == 3 and len(design["saved_limits"]) == 3
     assert tank_design_from_workbook(path, 7000)["liquid_level_mm"] == 7000
+    # Template consistency: tank height 8,575 mm vs 7,657 mm of courses; yield entered as tensile in three blocks.
+    assert len(design["warnings"]) == 4
+    assert "8,575" in design["warnings"][0] and all("410 MPa" in w for w in design["warnings"][1:])
+    # SI form: 4.9*37.42*(H-0.3)*2/(S*1); S = 175.89 (courses 1-2), 193.52 MPa (course 3).
+    for row, expected in zip(rows, (15.33873, 11.62758, 5.07854)):
+        close(row[12], expected, 1e-5)
+        assert 0 < row[11] / design["reference_t_min"][row[0]] - 1 < 0.005   # template's ft = mm/305 runs 0.2-0.3% low
+    _, locations, gate = tank_assessment(history, design, survey_id, "verify.py check only")
+    assert gate.startswith("Combined on recorded confirmation")
+    west = next(row for row in locations if row[:2] == [1, "West"])          # 19.8 -> 19.19 mm, 2017 -> 2020
+    close(west[4], 0.61 / 3)
+    close(west[7], (19.19 - 15.33873) / (4 * 0.61 / 3), 1e-5)              # 4.74 years, below the 5-year cap
+    close(west[8], (19.19 - 15.33873) / (2 * 0.61 / 3), 1e-5)
 
 
 def verify_ui(original_workbook=None):
@@ -566,9 +638,23 @@ def verify_ui(original_workbook=None):
     with open(files[-1], encoding="utf-8-sig", newline="") as handle:
         governing = dict((r["field"], r["value"]) for r in csv.DictReader(handle))
     assert governing["governing_position"] == "South-East" and governing["remaining_life_years"] == "0.0"
+    assert all(record["edition_basis"].startswith("Not confirmed")
+               for record in (design[0], row, governing))
+    # Template layout: the workbook's own formula t_min is exported beside WallScope's.
+    out = app.tank_run(str(TEMPLATE), ZERO, "From workbook", "", 20, 1, None, COURSES, "")
+    with open(out[8], encoding="utf-8-sig", newline="") as handle:
+        template_rows = list(csv.DictReader(handle))
+    assert "Combined" in out[0] and template_rows[0]["design_source"].startswith("API 653 - tmin")
+    assert abs(float(template_rows[0]["formula_difference_mm"])) < 1e-5
     # A mismatched manual design record withholds the combined table and its export.
     out = app.tank_run(str(SYNTHETIC), ZERO, "Entered below", "Other Tank", 20, 1, None, COURSES, "")
     assert "Withheld" in out[0] and out[5] is None and out[9] is None
+    # Recorded evidence combines them, and the gate and evidence travel with each exported location.
+    out = app.tank_run(str(SYNTHETIC), ZERO, "Entered below", "Other Tank", 20, 1, None, COURSES, "", False,
+                       "Asset register 2024-031")
+    with open(out[9], encoding="utf-8-sig", newline="") as handle:
+        confirmed = list(csv.DictReader(handle))
+    assert len(confirmed) == 24 and "2024-031" in confirmed[0]["equipment_gate"]
     if original_workbook:
         out = app.tank_run(original_workbook, ZERO, "From workbook", "", 20, 1, None, COURSES, "", True)
         assert "different equipment" in out[0] and out[5] is None and out[9] is None
@@ -644,6 +730,7 @@ if __name__ == "__main__":
     verify_tank_thickness()
     verify_tank_published_case()
     verify_synthetic_workbook()
+    verify_template_layout()
     verify_b31g()
     verify_b31g_appendix_a()
     verify_b31g_burst_subset()
