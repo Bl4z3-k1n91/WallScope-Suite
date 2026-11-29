@@ -503,9 +503,13 @@ def verify_extended_corrosion():
     close(row[-3], 44.24, 2e-4)
     close(row[-2], 138 / .9)
     assert row[-1] == "Within entered limits"
-    thermal, = part6_longitudinal_check(PART6_LOADS + "thermal,weight+thermal,200,0,0,", 100, .9)
-    close(thermal[-2], 1.67 * 100 / .9)
-    assert thermal[-1] == "Exceeds a stress limit"
+    # Parts 5 and 6 share sigma_e <= Hf Sa / RSFa, with Hf = 3.0 for weight plus thermal.
+    thermal, below = (part6_longitudinal_check(PART6_LOADS + f"thermal,weight+thermal,{hoop},0,0,", 100, .9)[0]
+                      for hoop in (340, 330))
+    close(thermal[-2], 3 * 100 / .9)
+    assert thermal[-1] == "Exceeds a stress limit" and below[-1] == "Within entered limits"
+    combined, = part5_combined_stress_check(PART5_LOADS.replace("weight case,weight", "thermal,weight+thermal"), 138, .9)
+    close(combined[-2], thermal[-2] * 138 / 100)
     compressed, = part6_longitudinal_check(PART6_LOADS + "compressive,weight,1,-8,0,5", 138, .9)
     assert compressed[-1] == "Exceeds a stress limit"
     mean_rsf, layers = part6_layered_rsf(PART6_LAYERS, 10)
@@ -638,7 +642,7 @@ def verify_ui(original_workbook=None):
     with open(files[-1], encoding="utf-8-sig", newline="") as handle:
         governing = dict((r["field"], r["value"]) for r in csv.DictReader(handle))
     assert governing["governing_position"] == "South-East" and governing["remaining_life_years"] == "0.0"
-    assert all(record["edition_basis"].startswith("Not confirmed")
+    assert all(record["edition_basis"].startswith("Partly confirmed")
                for record in (design[0], row, governing))
     # Template layout: the workbook's own formula t_min is exported beside WallScope's.
     out = app.tank_run(str(TEMPLATE), ZERO, "From workbook", "", 20, 1, None, COURSES, "")

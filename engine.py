@@ -357,8 +357,10 @@ def tank_workbook(path, zero_policy):
 #   RCA/(2N) when a positive rate is established, otherwise the 5-year unknown-rate maximum.
 
 TANK_METHOD = "API 653 whole-course t_min, product load (SI form)"
-TANK_EDITION_BASIS = ("Not confirmed. Target: API 653 5th Ed. (Nov 2014) with Addenda 1-4 and Errata 1-2; "
-                      "see STANDARDS.md")
+TANK_EDITION_BASIS = ("Partly confirmed. Current edition: API 653 5th Ed. (Nov 2014) with Addenda 1-4 and Errata 1-2. "
+                      "The 4.3.3.1(a) equation, Table 4.1 product factors, 0.1 in minimum, 200 ft limit and the 6.3.2.1 "
+                      "and 6.3.3.2 intervals match the 2003 text; the 5th Ed. SI table and 550 MPa cap are unverified. "
+                      "See STANDARDS.md")
 PSI_PER_MPA = 145.0377
 TANK_FLOOR_MM = 2.5
 TANK_MAX_COURSES = 20
@@ -856,6 +858,12 @@ def _plane_stress(hoop, axial, shear):
     return hoop - axial / 2, math.sqrt(3) * axial / 2, math.sqrt(3) * shear
 
 
+# Allowable stress factor Hf in the Part 5 and Part 6 supplemental-load criterion sigma_e <= Hf Sa / RSFa
+# (Eqns 5.35 and 6.30 in the published Codeware example report). Primary (weight) loads use 1.0. Primary plus
+# secondary (weight plus thermal) loads use 3.0, the ASME primary-plus-secondary limit of 3S.
+HF_PRIMARY, HF_PRIMARY_PLUS_SECONDARY = 1.0, 3.0
+
+
 def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns, thermal_factor):
     stress_limit = number(material_allowable, "Material allowable stress", positive=True)
     allowable_rsf = number(allowable_rsf, "Allowable RSF", positive=True)
@@ -877,7 +885,7 @@ def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns
         if most_compressive < 0 and compression is None:
             raise ValueError(f"Row {line}: supply the independently established compressive limit.")
         equivalent = [math.hypot(*_plane_stress(hoop, axial, shear)) for axial in longitudinal]
-        limit = (1 if kind == "weight" else thermal_factor) * stress_limit / allowable_rsf
+        limit = (HF_PRIMARY if kind == "weight" else thermal_factor) * stress_limit / allowable_rsf
         passes_compression = most_compressive >= 0 or abs(most_compressive) <= min(stress_limit, compression)
         passes = max(equivalent) <= limit and passes_compression
         results.append([label, kind, hoop, *longitudinal, shear, compression, *equivalent, limit,
@@ -887,12 +895,12 @@ def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns
 
 def part5_combined_stress_check(text, material_allowable, allowable_rsf):
     """Check supplied Point A and B stresses under §5.4.3.4."""
-    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, 3)
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, HF_PRIMARY_PLUS_SECONDARY)
 
 
 def part6_longitudinal_check(text, material_allowable, allowable_rsf):
     """Check supplied equivalent-section stresses under §6.4.3.5."""
-    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART6_LOAD_COLUMNS, 1.67)
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART6_LOAD_COLUMNS, HF_PRIMARY_PLUS_SECONDARY)
 
 
 PART5_SECTION_FIELDS = (
@@ -959,7 +967,7 @@ def part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, 
     cases = []
     for case, kind, (force, mx, my, torsion, shear), compression in _section_load_rows(loads, PART5_ACTION_COLUMNS):
         tau = torsion / (2 * s["torsion_area"] * s["ligament"]) + shear / s["net_area"]
-        limit = (1 if kind == "weight" else 3) * a / rsfa
+        limit = (HF_PRIMARY if kind == "weight" else HF_PRIMARY_PLUS_SECONDARY) * a / rsfa
         for point in ("a", "b"):
             yi = s[f"y_{point}"] / s["ix"]
             xi = s[f"x_{point}"] / s["iy"]
