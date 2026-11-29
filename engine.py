@@ -1,4 +1,4 @@
-"""Local inspection calculations. This module does not issue acceptance verdicts."""
+"""Local inspection calculations. Method criteria are reported with their validation status; this module does not make continued-service decisions."""
 
 import csv
 import io
@@ -98,6 +98,63 @@ def grid_analysis(text, nominal=None):
     return grid, summary
 
 
+def abaqus_shell_deck(text, height, thickness, modulus, poisson, pressure, axial_elements, max_sector_degrees):
+    """Generate an open-ended, base-clamped shell with a repeated radial survey at each elevation."""
+    rows, _ = review("roundness", text)
+    readings = sorted((angle, measured) for angle, measured, _, _ in rows)
+    if len(readings) < 3 or len({angle for angle, _ in readings}) != len(readings):
+        raise ValueError("Use at least three distinct survey angles around the full circumference.")
+    last_angles = readings[1:] + [(readings[0][0] + 360, readings[0][1])]
+    if any(end - start >= 180 for (start, _), (end, _) in zip(readings, last_angles)):
+        raise ValueError("Supply full circumferential coverage with less than 180 degrees between stations.")
+    height = number(height, "Shell height (mm)", positive=True)
+    thickness = number(thickness, "Wall thickness (mm)", positive=True)
+    modulus = number(modulus, "Elastic modulus (MPa)", positive=True)
+    poisson = number(poisson, "Poisson ratio")
+    pressure = number(pressure, "Internal pressure (MPa)", positive=True)
+    axial = number(axial_elements, "Axial elements", positive=True)
+    sector = number(max_sector_degrees, "Maximum sector angle", positive=True)
+    if not axial.is_integer() or axial > 100 or not 1 <= sector <= 45:
+        raise ValueError("Use 1 to 100 whole axial elements and a maximum sector angle from 1 to 45 degrees.")
+    if not -1 < poisson < .5 or thickness >= min(radius for _, radius in readings):
+        raise ValueError("Check the elastic Poisson ratio and shell thickness relative to the measured radius.")
+    axial = int(axial)
+    ring = []
+    for (start, radius), (end, next_radius) in zip(readings, last_angles):
+        divisions = math.ceil((end - start) / sector)
+        for index in range(divisions):
+            fraction = index / divisions
+            angle = math.radians(start + (end - start) * fraction)
+            interpolated = radius + (next_radius - radius) * fraction
+            ring.append((interpolated * math.cos(angle), interpolated * math.sin(angle)))
+    count = len(ring)
+    if count * axial > 50_000:
+        raise ValueError("Use fewer axial elements or a coarser survey for the 50,000-element export limit.")
+    lines = ["*Heading", "WallScope radial survey shell", "** Units: mm, N, MPa.",
+             "** Survey is the midsurface and repeats at every elevation.",
+             "** Open top and clamped base. Uniform internal pressure on shell only.",
+             "** Linear elastic material. Geometrically nonlinear static step.", "*Node"]
+    for layer in range(axial + 1):
+        z = height * (layer / axial)
+        for station, (x, y) in enumerate(ring, 1):
+            lines.append(f"{layer * count + station}, {x:.12g}, {y:.12g}, {z:.12g}")
+    lines.append("*Element, type=S4R, elset=SHELL")
+    for layer in range(axial):
+        for station in range(count):
+            start = layer * count + station + 1
+            following = layer * count + (station + 1) % count + 1
+            lines.append(f"{start}, {start}, {following}, {following + count}, {start + count}")
+    lines.extend(("*Nset, nset=BASE, generate", f"1, {count}, 1", "*Material, name=ELASTIC_SHELL",
+                  "*Elastic", f"{modulus:.12g}, {poisson:.12g}",
+                  "*Shell Section, elset=SHELL, material=ELASTIC_SHELL", f"{thickness:.12g}, 5",
+                  "*Surface, name=INSIDE, type=ELEMENT", "SHELL, SNEG",
+                  "*Boundary", "BASE, 1, 6", "*Step, name=PRESSURIZE, nlgeom=YES",
+                  "*Static", "0.1, 1.0, 1.e-06, 0.1", "*Dsload", f"INSIDE, P, {pressure:.12g}",
+                  "*Output, field", "*Node Output", "U, RF", "*Element Output, elset=SHELL", "S, LE",
+                  "*End Step"))
+    return "\n".join(lines) + "\n", count * (axial + 1), count * axial
+
+
 def evaluate_row(key, label, values):
     if key == "brittle":
         operating, reference = values
@@ -176,70 +233,70 @@ def review(key, text):
 DIRECTIONS = ("North", "North-East", "East", "South-East", "South", "South-West", "West", "North-West")
 
 
-def _tank_sheets(path):
-    """Read survey cells and the course design sheet's equipment identifiers."""
+def xlsx_sheets(path, names):
+    """Return saved cell values for the named sheets as {name: {(row, column_letters): value}}.
+
+    Formulas are not evaluated. A requested sheet that is absent maps to None.
+    """
     import posixpath
+    import re
     import xml.etree.ElementTree as ET
     from zipfile import ZipFile
 
     if not path or Path(path).stat().st_size > 10_000_000:
         raise ValueError("Select an XLSX workbook of up to 10 MB.")
     ns = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-    rows = [[None] * 7 for _ in range(57)]
+    found = {}
     with ZipFile(path) as archive:
         if sum(entry.file_size for entry in archive.infolist()) > 60_000_000:
             raise ValueError("Expanded workbook exceeds 60 MB.")
         book = ET.fromstring(archive.read("xl/workbook.xml"))
-        sheets = {item.get("name"): item for item in book.findall("./x:sheets/x:sheet", ns)}
-        if "Remaining Life" not in sheets:
-            raise ValueError("The workbook needs the template's Remaining Life sheet.")
         refs = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-        targets = {ref.get("Id"): ref.get("Target") for ref in refs if ref.get("TargetMode") != "External"}
-        def sheet_cells(name):
-            rid = sheets[name].get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
-            if rid not in targets:
-                raise ValueError("The workbook has no embedded sheet for " + name)
-            target = targets[rid]
-            entry = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
-            return ET.fromstring(archive.read(entry)).findall("./x:sheetData/x:row/x:c", ns)
+
         def xml_text(node):
             return "".join(part.text or "" for part in node.findall(".//x:t", ns))
         strings = []
         if "xl/sharedStrings.xml" in archive.namelist():
             strings = [xml_text(item) for item in ET.fromstring(archive.read("xl/sharedStrings.xml"))]
-        def cell_value(cell):
-            raw = cell.findtext("x:v", namespaces=ns)
-            kind = cell.get("t", "n")
-            if kind == "inlineStr":
-                return xml_text(cell)
-            if raw is not None and kind == "s":
-                return strings[int(raw)]
-            if raw is not None and kind == "n":
-                return float(raw)
-            return raw
-
-        for cell in sheet_cells("Remaining Life"):
-            address = cell.get("r", "")
-            if len(address) < 2 or address[0] not in "ABCDEFG" or not address[1:].isdigit():
+        for name in names:
+            sheet = next((item for item in book.findall("./x:sheets/x:sheet", ns) if item.get("name") == name), None)
+            if sheet is None:
+                found[name] = None
                 continue
-            row = int(address[1:])
-            if not 1 <= row <= len(rows):
-                continue
-            rows[row - 1][ord(address[0]) - ord("A")] = cell_value(cell)
-        design = {}
-        design_sheet = "API 653 - tmin 4.3.3.1 (a)"
-        if design_sheet in sheets:
-            fields = {"C4", "H4", "D10", "E11", "E12", "D13", "G9", "I9", "G10", "I10",
-                      "B15", "B16", "B17", "B18", "A49", "D49", "A62", "B56", "E56", "B69",
-                      "B79", "B81", "B83", "A11", "A12", "A13", "B14", "G8", "I8"}
-            design = {c.get("r"): cell_value(c) for c in sheet_cells(design_sheet) if c.get("r") in fields}
-    return rows, design
+            rid = sheet.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+            target = next((ref.get("Target") for ref in refs if ref.get("Id") == rid
+                           and ref.get("TargetMode") != "External"), None)
+            if target is None:
+                raise ValueError(f"The workbook has no embedded {name} sheet.")
+            sheet_path = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+            root = ET.fromstring(archive.read(sheet_path))
+            cells = {}
+            for cell in root.findall("./x:sheetData/x:row/x:c", ns):
+                match = re.fullmatch(r"([A-Z]{1,3})([0-9]+)", cell.get("r", ""))
+                if not match:
+                    continue
+                raw = cell.findtext("x:v", namespaces=ns)
+                kind = cell.get("t", "n")
+                if kind == "inlineStr":
+                    raw = xml_text(cell)
+                elif raw is not None and kind == "s":
+                    raw = strings[int(raw)]
+                elif raw is not None and kind == "n":
+                    raw = float(raw)
+                cells[(int(match.group(2)), match.group(1))] = raw
+            found[name] = cells
+    return found
 
 
-def _tank_surveys(rows, zero_policy):
-    if zero_policy not in ("Leave zero interpretation unresolved", "Treat earlier zeros as missing",
-                           "Use earlier zeros as numeric readings"):
-        raise ValueError("Select a supported earlier-zero interpretation.")
+def tank_workbook(path, zero_policy):
+    """Read the supplied template's named survey blocks without evaluating formulas."""
+    cells = xlsx_sheets(path, ["Remaining Life"])["Remaining Life"]
+    if cells is None:
+        raise ValueError("The workbook needs the template's Remaining Life sheet.")
+    rows = [[None] * 7 for _ in range(57)]
+    for (row, column), raw in cells.items():
+        if len(column) == 1 and column in "ABCDEFG" and 1 <= row <= len(rows):
+            rows[row - 1][ord(column) - ord("A")] = raw
     for start in (39, 50):
         for course, column in enumerate((0, 3, 5), 1):
             title = str(rows[start - 2][column]).strip().casefold()
@@ -288,141 +345,1271 @@ def _tank_surveys(rows, zero_policy):
     return report, matrix, course_summary
 
 
-def tank_workbook(path, zero_policy):
-    """Return the paired history, latest measurements and course statistics."""
-    rows, _ = _tank_sheets(path)
-    return _tank_surveys(rows, zero_policy)
+# ---------------------------------------------------------------------------
+# Tank shell: API 653 whole-course minimum thickness for product load
+# ---------------------------------------------------------------------------
+# Method basis (confirm against the edition you assess to):
+#   t_min = 4.9 D (H - 0.3) G / (S E)       [mm; D and H in m; S in MPa]
+#   S (product): courses 1-2 lesser of 0.80Y and 0.429T; higher courses lesser of 0.88Y and 0.472T
+#   t_min is not taken below 2.5 mm for any course.
+#   Remaining corrosion allowance RCA = latest thickness - t_min; N = measured loss rate.
+#   External visual scenario: lesser of 5 years and RCA/(4N). UT scenario: lesser of 15 years and
+#   RCA/(2N) when a positive rate is established, otherwise the 5-year unknown-rate maximum.
+
+TANK_METHOD = "API 653 whole-course t_min, product load (SI form)"
+TANK_FLOOR_MM = 2.5
+TANK_COURSE_COLUMNS = ("course", "height_mm", "yield_mpa", "tensile_mpa", "joint_efficiency", "corrosion_allowance_mm")
+TANK_DESIGN_SHEET = "WallScope Design"
+TANK_TEMPLATE_SHEET = "API 653 - tmin 4.3.3.1 (a)"
+TANK_DESIGN_SAMPLE = "course,height_mm,yield_mpa,tensile_mpa,joint_efficiency,corrosion_allowance_mm\n" \
+    "1,2500,250,400,0.85,1.5\n2,2500,250,400,0.85,1.5\n3,2500,250,400,0.85,1.5"
+TANK_COURSE_OUTPUTS = ("course", "bottom_elevation_mm", "height_mm", "liquid_head_m", "fill_condition", "yield_mpa",
+                       "tensile_mpa", "allowable_stress_mpa", "stress_basis", "joint_efficiency",
+                       "corrosion_allowance_mm", "t_calc_mm", "t_min_mm", "floor_applied")
+TANK_LOCATION_OUTPUTS = ("course", "position", "latest_mm", "t_min_mm", "loss_rate_mm_per_yr", "rca_mm",
+                         "years_to_t_min", "visual_interval_scenario_yr", "ut_interval_scenario_yr", "basis")
 
 
-def tank_projections(history, limits):
-    """Project time from the latest inspection to a supplied course thickness at the same location."""
-    results = []
-    for course, position, prior, current, earlier, latest, _, rate, pair_status in history:
-        limit = limits.get(course)
-        if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
-            limit = None
-        margin = None if latest is None or limit is None else latest - limit
-        years = None
-        if latest is None:
-            outcome = "Missing latest reading"
-        elif limit is None:
-            outcome = "Missing or invalid required thickness"
-        elif margin <= 0:
-            years = 0.0
-            outcome = "Already at or below threshold at latest survey"
-        elif rate is None:
-            outcome = pair_status
-        elif rate <= 0:
-            outcome = "No positive measured loss rate"
+def equipment_key(value):
+    return " ".join(str(value or "").split()).casefold()
+
+
+def tank_design(equipment_id, diameter_m, specific_gravity, liquid_level_mm, course_text):
+    """Validate a three-course welded-shell design record. A blank liquid level assumes fill to the top."""
+    rows = csv_rows(course_text)
+    if not rows or tuple(field.strip().lower() for field in rows[0]) != TANK_COURSE_COLUMNS:
+        raise ValueError("Use this course header: " + ",".join(TANK_COURSE_COLUMNS))
+    if len(rows) != 4:
+        raise ValueError("Enter exactly three shell courses, numbered 1 to 3 from the bottom.")
+    courses = []
+    for index, record in enumerate(rows[1:], 1):
+        if len(record) != len(TANK_COURSE_COLUMNS):
+            raise ValueError(f"Course row {index} is incomplete.")
+        course = number(record[0], "Course")
+        if course != index:
+            raise ValueError("Number the courses 1, 2, 3 from the bottom.")
+        height, yield_mpa, tensile = (number(record[i], TANK_COURSE_COLUMNS[i], positive=True) for i in (1, 2, 3))
+        efficiency = number(record[4], "joint_efficiency", positive=True)
+        allowance = number(record[5], "corrosion_allowance_mm", minimum=0)
+        if efficiency > 1:
+            raise ValueError("Joint efficiency must be greater than 0 and at most 1.")
+        if tensile < yield_mpa:
+            raise ValueError(f"Course {index}: tensile strength must not be below yield strength.")
+        courses.append(dict(course=index, height_mm=height, yield_mpa=yield_mpa, tensile_mpa=tensile,
+                            joint_efficiency=efficiency, corrosion_allowance_mm=allowance))
+    total = sum(item["height_mm"] for item in courses)
+    assumed = liquid_level_mm in (None, "")
+    level = total if assumed else number(liquid_level_mm, "Maximum liquid level", positive=True)
+    if level > total + 1e-9:
+        raise ValueError(f"Maximum liquid level exceeds the shell height of {total:g} mm.")
+    diameter = number(diameter_m, "Tank diameter", positive=True)
+    if diameter > 60.96:
+        raise ValueError("The supported whole-course method is limited to tanks up to 200 ft (60.96 m) in diameter.")
+    return dict(equipment_id=" ".join(str(equipment_id or "").split()),
+                diameter_m=diameter,
+                specific_gravity=number(specific_gravity, "Specific gravity", positive=True),
+                liquid_level_mm=level, liquid_level_assumed=assumed, shell_height_mm=total, courses=courses)
+
+
+def tank_design_from_workbook(path, template_level=None):
+    """Read a WallScope Design sheet: key/value rows in A:B, then a course table headed 'course'."""
+    sheets = xlsx_sheets(path, [TANK_DESIGN_SHEET, TANK_TEMPLATE_SHEET])
+    cells = sheets[TANK_DESIGN_SHEET]
+    if cells is None:
+        legacy = sheets[TANK_TEMPLATE_SHEET]
+        return None if legacy is None else _tank_template_design(legacy, template_level)
+    columns = "ABCDEF"
+    last = max((row for row, _ in cells), default=0)
+    values, table = {}, []
+    for row in range(1, last + 1):
+        line = [cells.get((row, column)) for column in columns]
+        key = str(line[0] or "").strip().lower()
+        if table or key == "course":
+            if any(value not in (None, "") for value in line):
+                table.append(",".join("" if v is None else (f"{v:g}" if isinstance(v, float) else str(v)) for v in line))
+        elif key:
+            values[key] = line[1]
+    for required in ("equipment_id", "diameter_m", "specific_gravity"):
+        if values.get(required) in (None, ""):
+            raise ValueError(f"The {TANK_DESIGN_SHEET} sheet is missing {required}.")
+    return tank_design(values["equipment_id"], values["diameter_m"], values["specific_gravity"],
+                       values.get("max_liquid_level_mm"), "\n".join(table))
+
+
+def _tank_template_identity(cells, name_column):
+    fields = (cells.get((4, "C")), cells.get((4, name_column)))
+    if not all(equipment_key(value) for value in fields):
+        return ""
+    return " | ".join(" ".join(str(value).split()) for value in fields)
+
+
+def _tank_template_design(cells, level):
+    labels = {
+        (11, "A"): "Nominal Diameter (ft) & (mm):", (12, "A"): "Height (ft) & (mm):",
+        (13, "A"): "Specific Gravity:", (14, "B"): "(mm)", (8, "G"): "Yield (MPa)", (8, "I"): "Tensile (MPa)",
+        (49, "A"): "Strake Number: 1", (49, "D"): "Strake Number: 2", (62, "A"): "Strake Number: 3",
+    }
+    if any(equipment_key(cells.get(key)) != equipment_key(label) for key, label in labels.items()):
+        raise ValueError("The original design sheet does not match the supported labeled three-course layout.")
+    if number(cells.get((18, "B")), "Fourth course height", minimum=0):
+        raise ValueError("The original template importer supports three active courses.")
+    allowance = number(cells.get((10, "D")), "Corrosion allowance (inches)", minimum=0) * 25.4
+    course_table = [",".join(TANK_COURSE_COLUMNS)]
+    for course, strength_row, weld in ((1, 9, (56, "B")), (2, 10, (56, "E")), (3, 10, (69, "B"))):
+        fields = (course, cells.get((14 + course, "B")), cells.get((strength_row, "G")),
+                  cells.get((strength_row, "I")), cells.get(weld), allowance)
+        course_table.append(",".join(str(value) for value in fields))
+    diameter = number(cells.get((11, "E")), "Nominal diameter (mm)", positive=True) / 1000
+    design = tank_design(_tank_template_identity(cells, "H"), diameter, cells.get((13, "D")),
+                         level, "\n".join(course_table))
+    if design["liquid_level_mm"] > number(cells.get((12, "E")), "Tank height (mm)", positive=True):
+        raise ValueError("Maximum liquid level exceeds the original template's tank height.")
+    design["source"] = TANK_TEMPLATE_SHEET
+    design["saved_limits"] = tuple(cells.get((row, "B")) for row in (79, 81, 83))
+    return design
+
+
+def tank_survey_equipment_id(path):
+    """Find a survey equipment label on the Remaining Life sheet, such as 'Equipment ID' or 'Tank No.'."""
+    import re
+    cells = xlsx_sheets(path, ["Remaining Life"])["Remaining Life"] or {}
+    if equipment_key(cells.get((4, "A"))) == "equipment number:" and equipment_key(cells.get((4, "F"))) == "equipment:":
+        return _tank_template_identity(cells, "G")
+    label = re.compile(r"^(equipment|tank)\s*(id|no\.?|number|name|tag)\s*:?\s*(.*)$", re.IGNORECASE)
+
+    def column_after(column):
+        value = 0
+        for char in column:
+            value = value * 26 + ord(char) - 64
+        value += 1
+        result = ""
+        while value:
+            value, rest = divmod(value - 1, 26)
+            result = chr(65 + rest) + result
+        return result
+    for (row, column), value in sorted(cells.items()):
+        match = label.match(str(value).strip()) if isinstance(value, str) else None
+        if match:
+            inline = match.group(3).strip()
+            neighbour = cells.get((row, column_after(column)))
+            found = inline or (" ".join(str(neighbour).split()) if neighbour not in (None, "") else "")
+            if found:
+                return found
+    return ""
+
+
+def tank_thickness(design):
+    rows, bottom = [], 0.0
+    diameter, gravity, level = design["diameter_m"], design["specific_gravity"], design["liquid_level_mm"]
+    for item in design["courses"]:
+        head = (level - bottom) / 1000
+        y, t = item["yield_mpa"], min(item["tensile_mpa"], 550.0)
+        if item["course"] <= 2:
+            stress, basis = min(0.80 * y, 0.429 * t), "lesser of 0.80Y, 0.429T"
         else:
-            years = number(margin / rate, "Projected years from latest survey")
-            outcome = "Projected at constant paired rate"
-        results.append([course, position, prior, current, earlier, latest, pair_status, rate, limit, margin,
-                        years, outcome])
+            stress, basis = min(0.88 * y, 0.472 * t), "lesser of 0.88Y, 0.472T"
+        if head <= 0:
+            fill, calc = "Dry (at or above maximum liquid level)", 0.0
+        else:
+            fill = "Wetted"
+            calc = max(0.0, 4.9 * diameter * (head - 0.3) * gravity / (stress * item["joint_efficiency"]))
+        t_min = max(calc, TANK_FLOOR_MM)
+        if t < item["tensile_mpa"]:
+            basis += "; tensile strength capped at 550 MPa"
+        rows.append([item["course"], bottom, item["height_mm"], max(head, 0.0), fill, y, item["tensile_mpa"], stress, basis,
+                     item["joint_efficiency"], item["corrosion_allowance_mm"], calc, t_min, calc < TANK_FLOOR_MM])
+        bottom += item["height_mm"]
+    return rows
+
+
+def tank_assessment(history, design, survey_equipment_id):
+    """Combine the survey history with the design t_min. Returns (course_rows, location_rows or None, gate)."""
+    course_rows = tank_thickness(design)
+    design_id, survey_id = design["equipment_id"], " ".join(str(survey_equipment_id or "").split())
+    if not design_id or not survey_id:
+        gate = "Withheld: equipment identifier missing for the " + \
+               " and ".join(name for name, value in (("design", design_id), ("survey", survey_id)) if not value) + "."
+        return course_rows, None, gate
+    if equipment_key(design_id) != equipment_key(survey_id):
+        return course_rows, None, f"Withheld: design record '{design_id}' and survey '{survey_id}' identify different equipment."
+    t_min = {row[0]: row[12] for row in course_rows}
+    locations = []
+    for course, position, _, _, _, latest, _, rate, status in history:
+        threshold = t_min[course]
+        rca = years = visual = ut = None
+        if latest is None:
+            basis = "No latest reading"
+        elif latest <= threshold:
+            rca, years = latest - threshold, 0.0
+            basis = "At or below t_min: requires engineering evaluation"
+        else:
+            rca = latest - threshold
+            if rate is not None and rate > 0:
+                years = rca / rate
+                visual, ut = tank_external_intervals(years)
+                basis = "Positive measured loss rate"
+            else:
+                visual, ut = 5.0, 5.0
+                basis = ("No paired rate (" + status.lower() + ")" if rate is None else "Nonpositive measured rate") + \
+                        ": unknown-rate scenario"
+        locations.append([course, position, latest, threshold, rate, rca, years, visual, ut, basis])
+    return course_rows, locations, f"Combined: design and survey both identify '{design_id}'."
+
+
+def tank_external_intervals(years):
+    """Return external visual and UT known-rate interval caps in years."""
+    return min(5.0, years / 4), min(15.0, years / 2)
+
+
+def tank_governing_summary(history, locations, identity_status, basis_confirmed=False):
+    """Return the most restrictive paired location when the survey basis is complete."""
+    result = dict(status=identity_status, latest_survey_year=history[0][3], basis_confirmed=basis_confirmed,
+                  assessed_locations=len(history), missing_latest=None, unavailable_positive_rate=None,
+                  governing_course=None, governing_position=None, latest_mm=None, t_min_mm=None,
+                  loss_rate_mm_per_yr=None, remaining_life_years=None, external_visual_years=None, shell_ut_years=None)
+    if locations is None:
+        return result
+    missing = sum(row[2] is None for row in locations)
+    unknown = sum(row[4] is None or row[4] <= 0 for row in locations)
+    result.update(missing_latest=missing, unavailable_positive_rate=unknown)
+    below = [row for row in locations if row[6] == 0]
+    if below:
+        governing = min(below, key=lambda row: row[5])
+        result.update(status="At or below threshold. Engineering evaluation required.", remaining_life_years=0.0)
+    elif missing or unknown or not basis_confirmed:
+        result["status"] = ("Governing interval withheld. Verify design, survey coverage, and rates. "
+                            f"Missing latest readings: {missing}. Locations without a positive paired rate: {unknown}.")
+        return result
+    else:
+        governing = min(locations, key=lambda row: row[6])
+        result.update(status="Governing measured-location scenario", remaining_life_years=governing[6],
+                      external_visual_years=governing[7], shell_ut_years=governing[8])
+    result.update(governing_course=governing[0], governing_position=governing[1], latest_mm=governing[2],
+                  t_min_mm=governing[3], loss_rate_mm_per_yr=governing[4])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Corrosion: ASME B31G original and modified (0.85dL) methods
+# ---------------------------------------------------------------------------
+# Not benchmarked against a B31G edition held by this project. Formulas follow the published methods:
+#   z = L^2 / (D t)
+#   Original:  S_flow = 1.1 SMYS. z <= 20: M = sqrt(1 + 0.8 z), S_F = S_flow (1 - 2/3 d/t) / (1 - 2/3 (d/t) / M)
+#              z > 20: S_F = S_flow (1 - d/t)
+#   Modified:  S_flow = SMYS + 69 MPa (10 ksi). z <= 50: M = sqrt(1 + 0.6275 z - 0.003375 z^2); z > 50: M = 0.032 z + 3.3
+#              S_F = S_flow (1 - 0.85 d/t) / (1 - 0.85 (d/t) / M)
+#   P_F = 2 S_F t / D. Criterion: S_F >= SF x S_O, with S_O = P_o D / (2 t), i.e. P_F / SF >= P_o.
+#   Original-method allowable length (Level 0 basis): L = 1.12 B sqrt(D t),
+#              B = sqrt(((d/t) / (1.1 d/t - 0.15))^2 - 1), B = 4 for d/t <= 0.175.
+
+B31G_UNITS = {"SI (mm, MPa)": ("mm", "MPa", 69.0), "US customary (in, psi)": ("in", "psi", 10_000.0)}
+B31G_METHODS = ("Original B31G", "Modified B31G (0.85dL)")
+B31G_STATUS = "Level 1 checked against B31G-2023 Appendix A Examples 1–3. Broader validation is open"
+B31G_OUTPUTS = ("method", "d_over_t", "L", "z", "folias_M", "flow_stress", "failure_stress", "failure_pressure",
+                "safe_pressure", "operating_hoop_stress", "pressure_ratio", "erf", "criterion")
+ILI_COLUMNS = ("defect_id", "axial_start", "axial_end", "circ_start", "circ_end", "depth")
+ILI_SAMPLE = "A1,100,160,40,70,2.5\nA2,175,200,50,90,3.8\nA3,600,640,300,330,1.5\nA4,1200,1500,10,60,4.6"
+ILI_GROUP_OUTPUTS = ("group", "members", "axial_start", "axial_end", "length", "max_depth", "d_over_t",
+                     "level0_allowable_length", "level0_result", "failure_pressure", "safe_pressure", "erf", "level1_result")
+
+
+PART6_METHOD = "API 579-1/ASME FFS-1 (2021), Part 6, single-surface pitting"
+PART6_COUPLE_COLUMNS = ("couple", "spacing", "angle_deg", "diameter_i", "depth_i", "diameter_j", "depth_j")
+PART6_COUPLE_RESULTS = (*PART6_COUPLE_COLUMNS, "ligament_i", "ligament_j", "rwt_i", "rwt_j",
+                        "diameter_limit_i", "diameter_limit_j", "net_ligament_fraction", "ligament_efficiency",
+                        "couple_rsf", "screening")
+PART6_PIT_COLUMNS = ("pit", "axial", "circumferential", "diameter", "depth")
+
+
+def part6_pair_nearest(text):
+    """Suggest unique neighboring pairs from an assessor-selected unwrapped inspection patch."""
+    records = csv_rows(text)
+    if not records or tuple(value.strip().lower() for value in records[0]) != PART6_PIT_COLUMNS:
+        raise ValueError("Use this pit header: " + ",".join(PART6_PIT_COLUMNS))
+    if not 2 <= len(records) - 1 <= 2000:
+        raise ValueError("Enter 2 to 2,000 pits for geometric pairing.")
+    pits = []
+    identifiers = set()
+    centers = set()
+    for record in records[1:]:
+        if len(record) != 5 or not record[0].strip() or record[0].strip() in identifiers:
+            raise ValueError("Every pit needs a complete row and a unique identifier.")
+        ident = record[0].strip()
+        x, y = (number(value, "Pit coordinate") for value in record[1:3])
+        if (x, y) in centers:
+            raise ValueError("Two pits have the same center.")
+        identifiers.add(ident)
+        centers.add((x, y))
+        pits.append((ident, x, y, number(record[3], "Pit diameter", positive=True),
+                     number(record[4], "Pit depth", minimum=0)))
+    pits.sort()
+    pairs = set()
+    for i, (_, x, y, _, _) in enumerate(pits):
+        j = min((j for j in range(len(pits)) if j != i),
+                key=lambda j: math.hypot(pits[j][1] - x, pits[j][2] - y))
+        pairs.add(tuple(sorted((i, j))))
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(PART6_COUPLE_COLUMNS)
+    for i, j in sorted(pairs):
+        first, x, y, di, wi = pits[i]
+        second, xj, yj, dj, wj = pits[j]
+        spacing = number(math.hypot(xj - x, yj - y), "Center spacing", positive=True)
+        angle = math.degrees(math.atan2(yj - y, xj - x)) % 180
+        writer.writerow([f"{first} ↔ {second}", spacing, angle, di, wi, dj, wj])
+    return output.getvalue()
+
+
+def _part6_pit(depth, width, reference, fca, opposite, tc, floor, diameter_scale, allowable):
+    ligament = reference - depth - (fca if opposite else 0)
+    ratio = min(1.0, ligament / tc)
+    if ligament < floor or ratio < .2:
+        return ligament, ratio, None, "Remaining ligament or wall ratio below limit"
+    if ratio >= allowable:
+        q = 50.0
+    else:
+        q = 1.123 * math.sqrt(max(0.0, ((1 - ratio) / (1 - ratio / allowable)) ** 2 - 1))
+    limit = q * diameter_scale
+    return ligament, ratio, limit, "Within limits" if width <= limit else "Pit diameter requires local thin area assessment"
+
+
+def _pit_couple_efficiency(s1, s2, angle, ligament_fraction):
+    radians = math.radians(angle)
+    mixed = math.sin(2 * radians) ** 2
+    equivalent = math.sqrt((math.cos(radians) ** 4 + mixed) * s1 ** 2
+                           - 1.5 * mixed * s1 * s2 + (math.sin(radians) ** 4 + mixed) * s2 ** 2)
+    return min(1.0, ligament_fraction * max(s1, s2, abs(s1 - s2)) / equivalent) if equivalent else 1.0
+
+
+def _part6_chart(text, ratio):
+    rows = csv_rows(text)
+    if not rows or tuple(v.strip().lower() for v in rows[0]) != ("rwt", "rsf"):
+        raise ValueError("Use the chart header rwt,rsf.")
+    if not 2 <= len(rows) - 1 <= 100 or any(len(row) != 2 for row in rows[1:]):
+        raise ValueError("Enter 2 to 100 pairs from the selected pitting chart.")
+    points = [(number(x, "Chart wall ratio", minimum=.2), number(y, "Chart RSF", positive=True)) for x, y in rows[1:]]
+    if any(x > 1 or y > 1 for x, y in points) or any(
+            a >= b or r > s for (a, r), (b, s) in zip(points, points[1:])):
+        raise ValueError("Chart wall ratios must increase and RSF must be nondecreasing. Both must be at most 1.")
+    for (left, rsf_left), (right, rsf_right) in zip(points, points[1:]):
+        if left <= ratio <= right:
+            return rsf_left + (rsf_right - rsf_left) * (ratio - left) / (right - left), points
+    raise ValueError("The selected chart points must bracket the calculated wall ratio.")
+
+
+def part6_widespread(level, units, component, diameter, reference, fca, side, base_mawp, required_pressure, allowable,
+                     depth=None, width=None, chart_reference="", chart="", hoop=None, axial=None, couples="",
+                     local_length=None, local_width=None, discontinuity=None, el=1, ec=1, vessel_allowable=None, pipe_y=None):
+    """Pressure screening for widespread pitting. Level 2 reports the circumferential assessment."""
+    if level not in (1, 2) or units not in B31G_UNITS or component not in ("Vessel", "Piping"):
+        raise ValueError("Select a supported level, component, and unit system.")
+    if side not in ("Same side", "Opposite sides"):
+        raise ValueError("Select the relative surfaces for pitting and future general corrosion.")
+    localized = any(value is not None for value in (local_length, local_width, discontinuity, vessel_allowable, pipe_y))
+    if localized:
+        if level != 2 or (component != "Piping" and pipe_y is not None):
+            raise ValueError("Use Level 2 pit couples for localization. The Y coefficient applies to straight pipe.")
+        local_length = number(local_length, "Physical axial extent", positive=True)
+        local_width = number(local_width, "Physical circumferential extent", positive=True)
+        discontinuity = number(discontinuity, "Distance to major discontinuity", minimum=0)
+    diameter = number(diameter, "Assessment inside diameter", positive=True)
+    reference = number(reference, "Reference wall", positive=True)
+    fca = number(fca, "Future corrosion allowance", minimum=0)
+    tc = number(reference - fca, "Future wall thickness", positive=True)
+    mawp = number(base_mawp, "Verified base MAWP", positive=True)
+    pressure = number(required_pressure, "Required pressure", positive=True)
+    allowable = number(allowable, "Allowable RSF", positive=True)
+    if allowable >= 1:
+        raise ValueError("Allowable RSF must be below 1.")
+    opposite = side == "Opposite sides"
+    floor = (1.3 if component == "Piping" else 2.5) if B31G_UNITS[units][0] == "mm" else (
+        .05 if component == "Piping" else .1)
+    diameter_scale = math.sqrt(number(diameter * tc, "Diameter times future wall thickness", positive=True))
+    result = dict(method=PART6_METHOD, level=level, units=units, component=component, inside_diameter=diameter,
+                  reference_wall=reference, fca=fca, surfaces=side, future_wall=tc, ligament_floor=floor,
+                  base_mawp=mawp, required_pressure=pressure, allowable_rsf=allowable,
+                  geometry="Localized" if localized else "Widespread", rsf=None, pressure_limit=None,
+                  equivalent_thickness=None)
+    rows = []
+    if level == 1:
+        depth = number(depth, "Maximum measured pit depth", minimum=0)
+        width = number(width, "Maximum measured pit diameter", positive=True)
+        ligament, ratio, limit, screen = _part6_pit(depth, width, reference, fca, opposite, tc, floor,
+                                                    diameter_scale, allowable)
+        result.update(maximum_depth=depth, maximum_diameter=width, ligament=ligament, wall_ratio=ratio,
+                      diameter_limit=limit, chart_reference=chart_reference.strip(), status=screen)
+        if screen != "Within limits":
+            return result, rows
+        if not chart_reference.strip():
+            raise ValueError("Identify the chart selected by the assessor.")
+        rsf, points = _part6_chart(chart, ratio)
+        for index, (rwt, value) in enumerate(points, 1):
+            result[f"chart_{index}_rwt"], result[f"chart_{index}_rsf"] = rwt, value
+    else:
+        hoop = number(hoop, "Hoop membrane stress", positive=True)
+        axial = number(axial, "Longitudinal membrane stress", minimum=0)
+        stress_scale = max(hoop, axial)
+        s1, s2 = hoop / stress_scale, axial / stress_scale
+        data = csv_rows(couples)
+        if not data or tuple(v.strip().lower() for v in data[0]) != PART6_COUPLE_COLUMNS:
+            raise ValueError("Use this pit-couple header: " + ",".join(PART6_COUPLE_COLUMNS))
+        if not 1 <= len(data) - 1 <= 2000:
+            raise ValueError("Enter 1 to 2,000 measured pit couples.")
+        seen = set()
+        for line, record in enumerate(data[1:], 2):
+            if len(record) != len(PART6_COUPLE_COLUMNS) or not record[0].strip() or record[0].strip() in seen:
+                raise ValueError(f"Row {line}: enter a complete couple with a unique identifier.")
+            label = record[0].strip()
+            seen.add(label)
+            spacing = number(record[1], f"{label} center spacing", positive=True)
+            angle = number(record[2], f"{label} angle", minimum=0)
+            if angle >= 360:
+                raise ValueError(f"{label}: angle must be below 360 degrees.")
+            di, wi, dj, wj = (number(v, f"{label} {field}", positive=field.startswith("diameter"), minimum=0)
+                              for v, field in zip(record[3:], PART6_COUPLE_COLUMNS[3:]))
+            ti, ri, max_i, si = _part6_pit(wi, di, reference, fca, opposite, tc, floor, diameter_scale, allowable)
+            tj, rj, max_j, sj = _part6_pit(wj, dj, reference, fca, opposite, tc, floor, diameter_scale, allowable)
+            ligament_fraction = 1 - (di / 2 + dj / 2) / spacing
+            screen = next((item for item in (si, sj) if item != "Within limits"), "Within limits")
+            efficiency = couple_rsf = None
+            if ligament_fraction <= 0:
+                screen = "Pit footprints touch or overlap"
+            if screen == "Within limits":
+                efficiency = _pit_couple_efficiency(s1, s2, angle, ligament_fraction)
+                couple_rsf = 1 - (1 - (ri + rj) / 2) * (1 - efficiency)
+            rows.append([label, spacing, angle, di, wi, dj, wj, ti, tj, ri, rj, max_i, max_j,
+                         ligament_fraction, efficiency, couple_rsf, screen])
+        result.update(hoop_stress=hoop, longitudinal_stress=axial, couple_count=len(rows))
+        if any(row[-2] is None for row in rows):
+            result["status"] = "Pressure result withheld. Review pit-couple screening."
+            return result, rows
+        rsf = mean(row[-2] for row in rows)
+    limit = mawp * min(1.0, rsf / allowable)
+    status = ("Meets required pressure within supported checks" if pressure <= limit
+              else "Calculated pressure limit is below required pressure")
+    if level == 2:
+        status += ". Circumferential assessment only. Verify longitudinal capacity separately."
+    result.update(rsf=rsf, pressure_limit=limit, equivalent_thickness=rsf * tc, status=status)
+    if localized and rsf < 1:
+        equivalent = part5_local_thin_area(1, units, diameter, reference, fca, 0, local_width, discontinuity,
+                                           el, ec, mawp, pressure, allowable, minimum=result["equivalent_thickness"],
+                                           length=local_length, vessel_allowable=vessel_allowable, component=component, pipe_y=pipe_y)
+        result.update(geometry="Equivalent local thin area", pressure_limit=equivalent["assessment_mawp"],
+                      status=equivalent["status"] + ". Equivalent Part 5 local thin area. Verify longitudinal capacity separately.")
+        for key in ("length", "width", "discontinuity", "rt", "parameter", "folias", "rsf", "vessel_allowable",
+                    "circumferential_required_wall", "assessment_mawp"):
+            result[f"equivalent_lta_{key}"] = equivalent.get(key)
+    return result, rows
+
+
+PART5_LOAD_COLUMNS = ("case", "type", "hoop_stress", "longitudinal_a", "longitudinal_b", "shear", "compression_allowable")
+PART5_LOAD_RESULTS = (*PART5_LOAD_COLUMNS, "equivalent_a", "equivalent_b", "equivalent_stress_allowable", "status")
+PART6_LOAD_COLUMNS = ("case", "type", "hoop_stress", "longitudinal_stress", "shear", "compression_allowable")
+PART6_LOAD_RESULTS = (*PART6_LOAD_COLUMNS, "equivalent_stress", "equivalent_stress_allowable", "status")
+
+
+def _plane_stress(hoop, axial, shear):
+    return hoop - axial / 2, math.sqrt(3) * axial / 2, math.sqrt(3) * shear
+
+
+def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns, thermal_factor):
+    stress_limit = number(material_allowable, "Material allowable stress", positive=True)
+    allowable_rsf = number(allowable_rsf, "Allowable RSF", positive=True)
+    if allowable_rsf > 1:
+        raise ValueError("Allowable RSF must be at most 1.")
+    rows = csv_rows(text)
+    if not rows or tuple(v.strip().lower() for v in rows[0]) != columns:
+        raise ValueError("Use this load case header: " + ",".join(columns))
+    if not 1 <= len(rows) - 1 <= 4000:
+        raise ValueError("Enter 1 to 4,000 stress rows.")
+    results = []
+    for line, row in enumerate(rows[1:], 2):
+        if len(row) != len(columns) or not row[0].strip() or row[1].strip().lower() not in ("weight", "weight+thermal"):
+            raise ValueError(f"Row {line}: supply a case and type weight or weight+thermal.")
+        label, kind = row[0].strip(), row[1].strip().lower()
+        hoop, *longitudinal, shear = (number(v, name) for v, name in zip(row[2:-1], columns[2:-1]))
+        compression = None if not row[-1].strip() else number(row[-1], "Compression allowable", positive=True)
+        most_compressive = min(longitudinal)
+        if most_compressive < 0 and compression is None:
+            raise ValueError(f"Row {line}: supply the independently established compressive limit.")
+        equivalent = [math.hypot(*_plane_stress(hoop, axial, shear)) for axial in longitudinal]
+        limit = (1 if kind == "weight" else thermal_factor) * stress_limit / allowable_rsf
+        passes_compression = most_compressive >= 0 or abs(most_compressive) <= min(stress_limit, compression)
+        passes = max(equivalent) <= limit and passes_compression
+        results.append([label, kind, hoop, *longitudinal, shear, compression, *equivalent, limit,
+                        "Within entered limits" if passes else "Exceeds a stress limit"])
     return results
 
 
-def tank_assessment(path, zero_policy):
-    rows, design = _tank_sheets(path)
-    history, matrix, summary = _tank_surveys(rows, zero_policy)
-    limits = {}
-    if str(rows[23][3]).strip().casefold() == "minimum thickness required" and str(rows[23][4]).strip() == "(mm)":
-        for course in range(1, 4):
-            label, value = rows[23 + course][3:5]
-            if str(label).strip().casefold() == f"strake {course}:":
-                limits[course] = value
-    _, basis = _equipment_check(rows, design)
-    projections = tank_projections(history, limits)
-    for result in projections:
-        result.extend([f"Remaining Life!E{24 + result[0]}", basis, zero_policy])
-    return history, matrix, summary, projections, basis
+def part5_combined_stress_check(text, material_allowable, allowable_rsf):
+    """Check supplied Point A and B stresses under §5.4.3.4."""
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, 3)
 
 
-def _equipment_check(rows, design):
-    survey_asset = (rows[3][2], rows[3][6])
-    design_asset = (design.get("C4"), design.get("H4"))
-    if not all((*survey_asset, *design_asset)):
-        return False, "Equipment identity incomplete across survey and design sheets"
-    if tuple(str(x).strip().casefold() for x in survey_asset) != tuple(str(x).strip().casefold() for x in design_asset):
-        return False, "Equipment identifiers differ between survey and design sheets"
-    return True, "Equipment labels match; design limits require engineering verification"
+def part6_longitudinal_check(text, material_allowable, allowable_rsf):
+    """Check supplied equivalent-section stresses under §6.4.3.5."""
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART6_LOAD_COLUMNS, 1.67)
 
 
-def welded_course_thickness(course, diameter_mm, head_mm, gravity, yield_mpa, tensile_mpa, efficiency):
-    """Whole wetted course, existing welded shell, product loading. Return allowable MPa and structural mm."""
-    diameter = number(diameter_mm, "Nominal diameter", positive=True)
-    head = number(head_mm, "Course liquid head", positive=True)
-    gravity = number(gravity, "Product specific gravity", positive=True)
-    strength = number(yield_mpa, "Minimum yield strength", positive=True)
-    tensile = number(tensile_mpa, "Minimum tensile strength", positive=True)
-    efficiency = number(efficiency, "Weld joint efficiency", positive=True)
-    if type(course) is not int or course < 1 or diameter > 60_960 or efficiency > 1 or strength > tensile:
-        raise ValueError("Check course number, 200 ft diameter limit, weld efficiency, and material strengths.")
-    psi_per_mpa = 1_000_000 / 6894.757293168
-    capped_tensile = min(tensile, 80_000 / psi_per_mpa)
-    allowable = min(.8 * strength, .429 * capped_tensile) if course <= 2 else min(.88 * strength, .472 * capped_tensile)
-    denominator = number(allowable * psi_per_mpa * efficiency, "Allowable joint stress", positive=True)
-    pressure_inches = number(2.6 * (diameter / 304.8) * max(0.0, head / 304.8 - 1) * gravity / denominator,
-                             "Hydrostatic thickness")
-    return allowable, number(25.4 * max(0.1, pressure_inches), "Minimum thickness")
+PART5_SECTION_FIELDS = (
+    "net_area", "pressure_area", "ix", "iy", "x_a", "y_a", "x_b", "y_b", "force_arm", "pressure_arm",
+    "torsion_area", "ligament", "circumferential_efficiency", "longitudinal_stress_factor", "hoop_per_pressure",
+)
+PART5_ACTION_COLUMNS = ("case", "type", "axial_force", "moment_x", "moment_y", "torsion", "shear_force",
+                        "compression_allowable")
+PART5_PRESSURE_RESULTS = ("case", "type", "point", "hoop_stress", "longitudinal_stress", "shear", "equivalent_stress",
+                          "equivalent_stress_allowable", "case_pressure_min", "case_pressure_max")
+PART6_ACTION_COLUMNS = ("case", "type", "axial_force", "bending_moment", "torsion", "shear_force",
+                        "compression_allowable")
+PART6_DERIVED_RESULTS = (*PART6_LOAD_COLUMNS, "equivalent_stress", "equivalent_stress_allowable", "status", "fiber")
 
 
-def known_rate_intervals(years):
-    """Location-level external visual and ultrasonic known-rate scenarios, in years."""
-    life = number(years, "Time to structural thickness", minimum=0)
-    return min(5.0, life / 4), min(15.0, life / 2)
+def _section_load_rows(text, columns):
+    rows = csv_rows(text)
+    if not rows or tuple(field.strip().lower() for field in rows[0]) != columns:
+        raise ValueError("Use this section loads header: " + ",".join(columns))
+    if not 1 <= len(rows) - 1 <= 2000:
+        raise ValueError("Enter 1 to 2,000 load cases.")
+    seen = set()
+    for line, row in enumerate(rows[1:], 2):
+        if len(row) != len(columns) or not row[0].strip() or row[0].strip() in seen or row[1].strip().lower() not in ("weight", "weight+thermal"):
+            raise ValueError(f"Row {line}: supply a unique case and type weight or weight+thermal.")
+        case = row[0].strip()
+        seen.add(case)
+        values = [number(value, field) for value, field in zip(row[2:-1], columns[2:-1])]
+        compression = None if not row[-1].strip() else number(row[-1], "Compression allowable", positive=True)
+        yield case, row[1].strip().lower(), values, compression
 
 
-def tank_course_calculation(path, zero_policy, liquid_level_mm=None):
-    """Recalculate the three-course template and reconcile with its saved design-sheet results."""
-    rows, design = _tank_sheets(path)
-    expected_labels = {"A49": "Strake Number: 1", "D49": "Strake Number: 2", "A62": "Strake Number: 3",
-                       "B14": "(mm)", "G8": "Yield (MPa)", "I8": "Tensile (MPa)",
-                       "A11": "Nominal Diameter (ft) & (mm):", "A12": "Height (ft) & (mm):", "A13": "Specific Gravity:"}
-    if any(str(design.get(cell)).strip() != label for cell, label in expected_labels.items()):
-        raise ValueError("Whole-course calculation requires the supported three-course welded design sheet (a) and its labeled units.")
-    if number(design.get("B18"), "Fourth course height", minimum=0) != 0:
-        raise ValueError("This workbook importer supports three active courses.")
-    heights = [number(design.get(cell), "Course height (mm)", positive=True) for cell in ("B15", "B16", "B17")]
-    level_source = "Entered liquid level" if liquid_level_mm is not None else "Sum of modeled course heights"
-    level = number(sum(heights) if liquid_level_mm is None else liquid_level_mm, "Maximum liquid level", positive=True)
-    if level > min(sum(heights), number(design.get("E12"), "Tank height", positive=True)):
-        raise ValueError("Maximum liquid level exceeds the tank height or modeled courses.")
-    allowance = number(design.get("D10"), "Added corrosion allowance (inches)", minimum=0) * 25.4
-    matches, basis = _equipment_check(rows, design)
-    design_rows, structural_limits = [], {}
-    elevation = 0.0
-    for course, joint_cell, saved_cell in ((1, "B56", "B79"), (2, "E56", "B81"), (3, "B69", "B83")):
-        strength_row = 9 if course == 1 else 10
-        yield_mpa, tensile_mpa = design.get(f"G{strength_row}"), design.get(f"I{strength_row}")
-        head = max(0.0, level - elevation)
-        stress = minimum = with_allowance = difference = None
-        saved = design.get(saved_cell)
-        if head > 0:
-            stress, minimum = welded_course_thickness(course, design.get("E11"), head, design.get("D13"),
-                                                      yield_mpa, tensile_mpa, design.get(joint_cell))
-            structural_limits[course] = minimum
-            with_allowance = number(minimum + allowance, "Thickness with allowance")
-            if isinstance(saved, float) and math.isfinite(saved):
-                difference = with_allowance - saved
-        design_rows.append([course, design.get("C4"), design.get("H4"), level_source, level, elevation, head,
-                            design.get("E11"), design.get("D13"), yield_mpa, tensile_mpa, design.get(joint_cell),
-                            stress, minimum, allowance, with_allowance, saved, difference,
-                            "Product head only" if head > 0 else "Above liquid level", basis])
-        elevation += heights[course - 1]
-    history, _, _ = _tank_surveys(rows, zero_policy)
-    inspection_rows = []
-    for result in tank_projections(history, structural_limits if matches else {}):
-        years = result[10]
-        visual = ultrasonic = None
-        status = result[11]
-        if not matches:
-            status = basis
-        elif result[0] not in structural_limits:
-            status = "Above liquid level"
-        elif years == 0:
-            status = "Threshold reached; engineering review required"
-        elif years is not None:
-            visual, ultrasonic = known_rate_intervals(years)
-        inspection_rows.append([*result[:11], visual, ultrasonic, status, basis, zero_policy])
-    return design_rows, inspection_rows, basis
+def _pressure_stress_interval(hoop, axial, slope, shear, limit):
+    """Pressure fraction interval satisfying the equivalent stress limit for affine stresses."""
+    initial = tuple(value / limit for value in _plane_stress(0, axial, shear))
+    change = tuple(value / limit for value in _plane_stress(hoop, slope, 0))
+    change_norm = math.hypot(*change)
+    if not change_norm:
+        return (-math.inf, math.inf) if math.hypot(*initial) <= 1 else (math.inf, -math.inf)
+    unit = tuple(value / change_norm for value in change)
+    parallel = math.fsum(a * b for a, b in zip(initial, unit))
+    perpendicular = math.hypot(*(a - parallel * b for a, b in zip(initial, unit)))
+    if perpendicular > 1:
+        return math.inf, -math.inf
+    half_range = math.sqrt((1 - perpendicular) * (1 + perpendicular))
+    return (-parallel - half_range) / change_norm, (-parallel + half_range) / change_norm
+
+
+def part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, allowable_rsf):
+    """Level 2 pressure envelope from verified section properties and fixed section actions."""
+    a = number(material_allowable, "Material allowable stress", positive=True)
+    rsfa = number(allowable_rsf, "Allowable RSF", positive=True)
+    cap = number(pressure_cap, "Verified pressure cap", positive=True)
+    if rsfa > 1:
+        raise ValueError("Allowable RSF must be at most 1.")
+    if set(section) != set(PART5_SECTION_FIELDS):
+        raise ValueError("Supply all Part 5 section properties and analysis factors.")
+    signed = {"x_a", "y_a", "x_b", "y_b", "force_arm", "pressure_arm"}
+    s = {key: number(section[key], key, positive=key not in signed) for key in PART5_SECTION_FIELDS}
+    if s["circumferential_efficiency"] > 1:
+        raise ValueError("Circumferential efficiency must be at most 1.")
+    stress_factor = s["longitudinal_stress_factor"] / s["circumferential_efficiency"]
+    hoop = cap * s["hoop_per_pressure"]
+    cases = []
+    for case, kind, (force, mx, my, torsion, shear), compression in _section_load_rows(loads, PART5_ACTION_COLUMNS):
+        tau = torsion / (2 * s["torsion_area"] * s["ligament"]) + shear / s["net_area"]
+        limit = (1 if kind == "weight" else 3) * a / rsfa
+        for point in ("a", "b"):
+            yi = s[f"y_{point}"] / s["ix"]
+            xi = s[f"x_{point}"] / s["iy"]
+            axial = stress_factor * (force / s["net_area"] + yi * (mx + force * s["force_arm"]) + xi * my)
+            slope = stress_factor * cap * s["pressure_area"] * (1 / s["net_area"] + yi * s["pressure_arm"])
+            lo, hi = _pressure_stress_interval(hoop, axial, slope, tau, limit)
+            if min(axial, axial + slope) < 0:
+                if compression is None:
+                    raise ValueError(f"{case}: supply an independently established compression allowable.")
+                compression = min(a, compression)
+                if slope > 0:
+                    lo = max(lo, (-compression - axial) / slope)
+                elif slope < 0:
+                    hi = min(hi, (-compression - axial) / slope)
+                elif axial < -compression:
+                    lo, hi = math.inf, -math.inf
+            cases.append((case, kind, point.upper(), axial, slope, tau, limit, lo, hi))
+    first = max(0.0, max(row[-2] for row in cases))
+    last = min(1.0, min(row[-1] for row in cases))
+    feasible = first <= last and last > 0
+    fraction = last if feasible else 1.0
+    rows = [[case, kind, point, hoop * fraction, axial + slope * fraction, tau,
+             math.hypot(*_plane_stress(hoop * fraction, axial + slope * fraction, tau)), limit,
+             max(0.0, lo) * cap if max(0.0, lo) <= min(1.0, hi) else None,
+             min(1.0, hi) * cap if max(0.0, lo) <= min(1.0, hi) else None]
+            for case, kind, point, axial, slope, tau, limit, lo, hi in cases]
+    return dict(pressure_cap=cap, pressure_limit=last * cap if feasible else None,
+                minimum_pressure=first * cap if feasible else None, report_pressure=fraction * cap), rows
+
+
+def part6_stresses_from_loads(loads, diameter, future_wall, rsf, face, pressure, efficiency, material_allowable, allowable_rsf):
+    """Calculate Table 6.2 section properties and both extreme-fiber stress checks for a straight cylinder."""
+    diameter = number(diameter, "Future-corroded inside diameter", positive=True)
+    tc = number(future_wall, "Future-corroded wall", positive=True)
+    rsf = number(rsf, "Pitting RSF", positive=True)
+    pressure = number(pressure, "Pressure for the supplemental load check", minimum=0)
+    efficiency = number(efficiency, "Circumferential joint efficiency", positive=True)
+    if max(rsf, efficiency) > 1 or face not in ("Inside", "Outside"):
+        raise ValueError("Choose the pit face and use RSF and joint efficiency at most 1.")
+    teq = tc * rsf
+    outer = diameter + 2 * tc if face == "Inside" else diameter + 2 * teq
+    inner = outer - 2 * teq if face == "Inside" else diameter
+    area = math.pi / 2 * teq * (inner + outer)
+    inertia = area * (outer ** 2 + inner ** 2) / 16
+    enclosed = math.pi / 4 * inner ** 2
+    torsion_area = math.pi / 16 * (inner + outer) ** 2
+    hoop = pressure / rsf * (diameter / (2 * tc) + .6)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(PART6_LOAD_COLUMNS)
+    for case, kind, (force, moment, torsion, shear), compression in _section_load_rows(loads, PART6_ACTION_COLUMNS):
+        membrane = (pressure * enclosed + force) / area
+        bending = abs(moment) * outer / (2 * inertia)
+        tau = torsion / (2 * torsion_area * teq) + shear / area
+        for axial in (membrane - bending, membrane + bending):
+            writer.writerow((case, kind, hoop, axial / efficiency, tau, compression))
+    checked = part6_longitudinal_check(buffer.getvalue(), material_allowable, allowable_rsf)
+    for index, row in enumerate(checked):
+        row.append(("Lower axial stress", "Higher axial stress")[index % 2])
+    return checked
+
+
+PART6_LAYER_COLUMNS = ("couple", "layer", "thickness", "efficiency")
+PART6_LAYER_RESULTS = ("couple", "listed_layer_thickness", "solid_remainder", "rsf")
+PART6_TWO_SURFACE_COLUMNS = ("surface", *PART6_COUPLE_COLUMNS)
+PART6_MAPPED_PIT_COLUMNS = ("surface", *PART6_PIT_COLUMNS)
+PART6_OVERLAP_RESULTS = ("inside_pit", "outside_pit", "center_spacing", "footprint_clearance", "wall_minus_combined_depth")
+
+
+def part6_detect_overlap(text, tc):
+    """Screen circular bounding footprints registered to the same unwrapped reference patch."""
+    tc = number(tc, "Future-corroded wall", positive=True)
+    records = csv_rows(text)
+    if not records or tuple(field.strip().lower() for field in records[0]) != PART6_MAPPED_PIT_COLUMNS:
+        raise ValueError("Use this mapped pit header: " + ",".join(PART6_MAPPED_PIT_COLUMNS))
+    if not 2 <= len(records) - 1 <= 2000:
+        raise ValueError("Enter 2 to 2,000 registered pits.")
+    faces = {"inside": {}, "outside": {}}
+    for line, row in enumerate(records[1:], 2):
+        if len(row) != 6 or row[0].strip().lower() not in faces or not row[1].strip():
+            raise ValueError(f"Row {line}: supply a valid surface and a unique pit ID on it.")
+        face = row[0].strip().lower()
+        if row[1].strip() in faces[face]:
+            raise ValueError(f"Row {line}: supply a unique pit ID on each face.")
+        x, y = (number(value, "Registered pit coordinate") for value in row[2:4])
+        diameter = number(row[4], "Projected bounding diameter", positive=True)
+        depth = number(row[5], "Effective pit depth", positive=True)
+        if depth >= tc:
+            raise ValueError(f"Row {line}: depth reaches the future wall thickness. The mapped pit requires separate review.")
+        faces[face][row[1].strip()] = (x, y, diameter / 2, depth)
+    if not all(faces.values()):
+        raise ValueError("Supply measured pits on both faces.")
+    matches = []
+    for inside, (x, y, radius, depth) in faces["inside"].items():
+        for outside, (other_x, other_y, other_radius, other_depth) in faces["outside"].items():
+            spacing = math.hypot(other_x - x, other_y - y)
+            clearance = spacing - (radius + other_radius)
+            if clearance <= 0:
+                matches.append([inside, outside, spacing, clearance, tc - depth - other_depth])
+    return matches
+
+
+PART6_MESH_COLUMNS = ("axial", "angle_deg", "inside_depth", "outside_depth")
+
+
+def part6_abaqus_pit_mesh(text, diameter, tc, radial_elements):
+    """Export a cylindrical brick mesh from a registered, full-circumference two-face depth grid."""
+    radius = number(diameter, "Future-corroded inside diameter", positive=True) / 2
+    tc = number(tc, "Future-corroded wall", positive=True)
+    radial_elements = number(radial_elements, "Through-wall subdivisions", minimum=2)
+    if not radial_elements.is_integer() or radial_elements > 16:
+        raise ValueError("Use 2 to 16 through-wall subdivisions.")
+    radial_elements = int(radial_elements)
+    records = csv_rows(text)
+    if not records or tuple(field.strip().lower() for field in records[0]) != PART6_MESH_COLUMNS:
+        raise ValueError("Use this grid header: " + ",".join(PART6_MESH_COLUMNS))
+    depths = {}
+    for line, row in enumerate(records[1:], 2):
+        if len(row) != 4:
+            raise ValueError(f"Row {line}: enter a complete depth measurement on both faces.")
+        z = number(row[0], "Axial position")
+        angle = number(row[1], "Angle in degrees", minimum=0)
+        inside = number(row[2], "Inside pit depth", minimum=0)
+        outside = number(row[3], "Outside pit depth", minimum=0)
+        if angle >= 360 or (z, angle) in depths:
+            raise ValueError(f"Row {line}: enter a unique axial and angular station with angle below 360 degrees.")
+        if inside + outside >= tc:
+            raise ValueError(f"Row {line}: the measured depths reach the full wall. A through-wall defect needs separate geometry.")
+        depths[z, angle] = (inside, outside)
+    zs = sorted({z for z, _ in depths})
+    angles = sorted({angle for _, angle in depths})
+    na = len(angles)
+    nr = radial_elements + 1
+    if len(zs) < 3 or na < 5 or len(depths) != len(zs) * na:
+        raise ValueError("Supply a complete grid of at least three axial and five angular stations.")
+    gaps = [b - a for a, b in zip(angles, [*angles[1:], angles[0] + 360])]
+    if max(gaps) >= 90:
+        raise ValueError("Use full-circumference stations with angular gaps below 90 degrees, including across zero.")
+    if len(zs) * na * nr > 250_000:
+        raise ValueError("Use at most 250,000 nodes per mesh.")
+    if any(depths[z, angle] != (0, 0) for z in (zs[0], zs[-1]) for angle in angles):
+        raise ValueError("Extend the grid to sound wall at both axial ends of the mesh.")
+    lines = ["*Heading", "WallScope registered two-surface pitting mesh", "** Mesh only. Use consistent length units.",
+             "*Part, name=PITTED_CYLINDER", "*Node"]
+    for z in zs:
+        for angle in angles:
+            inside, outside = depths[z, angle]
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            ligament = tc - inside - outside
+            for k in range(nr):
+                r = radius + inside + ligament * k / radial_elements
+                lines.append(f"{len(lines) - 4}, {r * c:.17g}, {r * s:.17g}, {z:.17g}")
+    lines.append("*Element, type=C3D8, elset=WALL")
+    surfaces = {"BORE": ("S6", []), "OUTSIDE": ("S4", []), "END_A": ("S1", []), "END_B": ("S2", [])}
+    elements = 0
+    for i in range(len(zs) - 1):
+        for j in range(na):
+            left = (i * na + j) * nr + 1
+            right = (i * na + (j + 1) % na) * nr + 1
+            for k in range(radial_elements):
+                bottom = (left + k, left + k + 1, right + k + 1, right + k)
+                top = tuple(node + na * nr for node in bottom)
+                elements += 1
+                lines.append(", ".join(map(str, (elements, *bottom, *top))))
+                if k == 0:
+                    surfaces["BORE"][1].append(elements)
+                if k == radial_elements - 1:
+                    surfaces["OUTSIDE"][1].append(elements)
+                if i == 0:
+                    surfaces["END_A"][1].append(elements)
+                if i == len(zs) - 2:
+                    surfaces["END_B"][1].append(elements)
+    for name, (side, ids) in surfaces.items():
+        lines.append(f"*Elset, elset={name}_ELEMENTS")
+        for start in range(0, len(ids), 16):
+            lines.append(", ".join(map(str, ids[start:start + 16])))
+        lines.extend([f"*Surface, name={name}, type=ELEMENT", f"{name}_ELEMENTS, {side}"])
+    lines.extend(["*End Part", "*Assembly, name=ASSEMBLY", "*Instance, name=CYLINDER, part=PITTED_CYLINDER",
+                  "*End Instance", "*End Assembly"])
+    return "\n".join(lines) + "\n", dict(nodes=len(zs) * na * nr, elements=elements,
+                                         overlap_stations=sum(a > 0 and b > 0 for a, b in depths.values()),
+                                         min_ligament=min(tc - a - b for a, b in depths.values()))
+
+
+def part6_layers_from_couples(text, tc, hoop, axial):
+    """Derive Eq. 6.32 layer inputs for screened, non-overlapping ID and OD pit couples."""
+    tc = number(tc, "Future-corroded wall", positive=True)
+    hoop = number(hoop, "Hoop membrane stress", positive=True)
+    axial = number(axial, "Longitudinal membrane stress", minimum=0)
+    stress_scale = max(hoop, axial)
+    records = csv_rows(text)
+    if not records or tuple(field.strip().lower() for field in records[0]) != PART6_TWO_SURFACE_COLUMNS:
+        raise ValueError("Use this two-surface couple header: " + ",".join(PART6_TWO_SURFACE_COLUMNS))
+    if not 2 <= len(records) - 1 <= 95:
+        raise ValueError("Enter 2 to 95 screened couples from both faces.")
+    faces = {"inside": set(), "outside": set()}
+    couples = {}
+    for line, row in enumerate(records[1:], 2):
+        if len(row) != len(PART6_TWO_SURFACE_COLUMNS) or row[0].strip().lower() not in faces or not row[1].strip():
+            raise ValueError(f"Row {line}: supply a surface and a complete measured pit couple.")
+        face = row[0].strip().lower()
+        label = row[1].strip()
+        if label in couples:
+            raise ValueError(f"Row {line}: couple IDs must be unique across both faces.")
+        spacing = number(row[2], "Center spacing", positive=True)
+        angle = number(row[3], "Couple angle", minimum=0)
+        di, wi, dj, wj = (number(value, field, positive=field.startswith("diameter"), minimum=0)
+                          for value, field in zip(row[4:], PART6_COUPLE_COLUMNS[3:]))
+        depth = max(wi, wj)
+        ligament_fraction = 1 - (di / 2 + dj / 2) / spacing
+        if angle >= 360 or not 0 < depth < tc or ligament_fraction <= 0:
+            raise ValueError(f"{label}: check angle, positive remaining wall, and separation of pit footprints.")
+        efficiency = _pit_couple_efficiency(hoop / stress_scale, axial / stress_scale, angle, ligament_fraction)
+        faces[face].add(depth)
+        couples[label] = (face, depth, efficiency)
+    if not all(faces.values()):
+        raise ValueError("Provide screened couples on both faces.")
+    if sum(max(depths) for depths in faces.values()) >= tc:
+        raise ValueError("The deepest layers leave no solid band across the section. Use a separate Level 3 assessment.")
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(PART6_LAYER_COLUMNS)
+    bands = {face: list(zip([0, *sorted(depths)], sorted(depths))) for face, depths in faces.items()}
+    for label, (face, depth, efficiency) in couples.items():
+        for index, (lo, hi) in enumerate(bands[face], 1):
+            if hi <= depth:
+                writer.writerow([label, f"{face}-{index}", hi - lo, efficiency])
+    return output.getvalue()
+
+
+def part6_layered_rsf(text, tc):
+    """Evaluate Eq. 6.32 from verified layer assignments and efficiencies for non-overlapping pitting."""
+    tc = number(tc, "Future-corroded wall", positive=True)
+    data = csv_rows(text)
+    if not data or tuple(value.strip().lower() for value in data[0]) != PART6_LAYER_COLUMNS:
+        raise ValueError("Use this layered assessment header: " + ",".join(PART6_LAYER_COLUMNS))
+    if not 1 <= len(data) - 1 <= 5000:
+        raise ValueError("Enter 1 to 5,000 affected layer rows.")
+    groups = {}
+    for line, row in enumerate(data[1:], 2):
+        if len(row) != 4 or not all(value.strip() for value in row):
+            raise ValueError(f"Row {line}: supply couple, layer, thickness and efficiency.")
+        couple, layer = (value.strip() for value in row[:2])
+        layers = groups.setdefault(couple, {})
+        efficiency = number(row[3], "Layer efficiency", minimum=0)
+        if layer in layers or efficiency > 1:
+            raise ValueError(f"Row {line}: use a unique layer per couple and efficiency between 0 and 1.")
+        layers[layer] = (number(row[2], "Layer thickness", positive=True), efficiency)
+    results = []
+    for couple, layers in groups.items():
+        affected = math.fsum(thickness for thickness, _ in layers.values())
+        if affected > tc and not math.isclose(affected, tc, rel_tol=1e-12):
+            raise ValueError(f"{couple}: listed layers exceed the future wall thickness.")
+        remainder = max(0.0, tc - affected)
+        if not remainder and all(efficiency < 1 for _, efficiency in layers.values()):
+            raise ValueError(f"{couple}: include a solid layer or leave a solid wall remainder.")
+        reduction = math.fsum(thickness / tc * (1 - efficiency) for thickness, efficiency in layers.values())
+        results.append([couple, affected, remainder, 1 - reduction])
+    return mean(row[-1] for row in results), results
+
+
+PART5_METHOD = "API 579-1/ASME FFS-1 (2021), Part 5, cylindrical shell under internal pressure"
+PART5_PROFILE_COLUMNS = ("position", "thickness")
+PART5_FOLIAS = (1.0010, -.014195, .29090, -.096420, .020890, -.0030540,
+                2.9570e-4, -1.8462e-5, 7.1553e-7, -1.5631e-8, 1.4656e-10)
+
+
+def _part5_strength(length, loss_fraction, size_scale):
+    parameter = number(1.285 * length / size_scale, "Flaw length parameter", positive=True)
+    folias = 0.0
+    for coefficient in reversed(PART5_FOLIAS):
+        folias = folias * min(parameter, 20.0) + coefficient
+    return parameter, folias, (1.0 - loss_fraction) / (1.0 - loss_fraction / folias)
+
+
+def _part5_profile(text, reference):
+    rows = csv_rows(text)
+    if not rows or tuple(value.strip().lower() for value in rows[0]) != PART5_PROFILE_COLUMNS:
+        raise ValueError("Use the profile header position,thickness.")
+    if not 3 <= len(rows) - 1 <= 501 or any(len(row) != 2 for row in rows[1:]):
+        raise ValueError("Enter 3 to 501 paired position and thickness readings.")
+    positions, thicknesses = zip(*[(number(x, "Station position"), number(t, "Thickness", minimum=0))
+                                   for x, t in rows[1:]])
+    spacing = number(positions[1] - positions[0], "Station spacing", positive=True)
+    for left, right in zip(positions, positions[1:]):
+        if not math.isclose(right - left, spacing, rel_tol=1e-8):
+            raise ValueError("Use increasing, uniformly spaced profile positions.")
+    if min(thicknesses[0], thicknesses[-1]) < reference:
+        raise ValueError("Bound the thin area with measured stations at or above the reference thickness.")
+    return positions, thicknesses, spacing
+
+
+def _part5_weakest_window(positions, thicknesses, spacing, tc, local_fca, size_scale):
+    """Evaluate centered subsections with linear interpolation at half-stations, clipped to the CTP."""
+    depths = [tc - (t - local_fca) for t in thicknesses]
+    half_depths = [depths[0]]
+    for left, right in zip(depths, depths[1:]):
+        half_depths.extend(((left + right) / 2, right))
+    areas = [0.0]
+    half_spacing = spacing / 2
+    for left, right in zip(half_depths, half_depths[1:]):
+        low, high = sorted((left, right))
+        if high <= 0:
+            area = 0.0
+        elif low < 0:
+            area = half_spacing * high / 2 * (high / (high - low))
+        else:
+            area = half_spacing * (low + high) / 2
+        areas.append(areas[-1] + area)
+    best = None
+    last = len(areas) - 1
+    for station in sorted(range(len(positions)), key=thicknesses.__getitem__):
+        center = station * 2
+        if depths[station] <= 0:
+            break
+        for step in range(1, max(center, last - center) + 1):
+            left, right = max(0, center - step), min(last, center + step)
+            length = (right - left) * half_spacing
+            area = areas[right] - areas[left]
+            original_area = length * tc
+            parameter, folias, rsf = _part5_strength(length, area / original_area, size_scale)
+            if best is None or rsf < best["rsf"]:
+                best = dict(rsf=rsf, start=positions[0] + left * half_spacing,
+                            end=positions[0] + right * half_spacing, center=positions[station],
+                            length=length, loss_area=area, original_area=original_area,
+                            parameter=parameter, folias=folias)
+    return best
+
+
+def part5_local_thin_area(level, units, diameter, reference, fca, local_fca, width, discontinuity,
+                          longitudinal_efficiency, circumferential_efficiency, base_mawp, required_pressure,
+                          allowable_rsf, minimum=None, length=None, profile="", vessel_allowable=None, component="Vessel",
+                          pipe_y=None):
+    """Assess one smooth local thin area using a supplied future-corroded shell ID and base MAWP."""
+    if level not in (1, 2) or units not in B31G_UNITS or component not in ("Vessel", "Piping"):
+        raise ValueError("Select Level 1 or 2 and a supported unit system.")
+    diameter = number(diameter, "Future-corroded inside diameter", positive=True)
+    reference = number(reference, "Reference wall thickness", positive=True)
+    fca = number(fca, "Future allowance away from the flaw", minimum=0)
+    local_fca = number(local_fca, "Future allowance in the flaw", minimum=0)
+    tc = number(reference - fca, "Reference thickness after future allowance", positive=True)
+    width = number(width, "Circumferential extent", positive=True)
+    discontinuity = number(discontinuity, "Distance to nearest major discontinuity", minimum=0)
+    el = number(longitudinal_efficiency, "Longitudinal weld efficiency", positive=True)
+    ec = number(circumferential_efficiency, "Circumferential weld efficiency", positive=True)
+    mawp = number(base_mawp, "Base MAWP at the future-corroded condition", positive=True)
+    pressure = number(required_pressure, "Required pressure", positive=True)
+    allowable = number(allowable_rsf, "Allowable RSF", positive=True)
+    if max(el, ec, allowable) > 1 or width >= math.pi * diameter:
+        raise ValueError("Efficiencies and allowable RSF must be at most 1. A full-wrap flaw is outside this method.")
+    readings = ()
+    if level == 2:
+        positions, thicknesses, spacing = _part5_profile(profile, reference)
+        readings = tuple(zip(positions, thicknesses))
+        length, minimum = positions[-1] - positions[0], min(thicknesses)
+    else:
+        minimum = number(minimum, "Minimum measured thickness", minimum=0)
+        length = number(length, "Longitudinal extent", positive=True)
+    ligament = minimum - local_fca
+    rt = number(ligament / tc, "Remaining thickness ratio")
+    scale = math.sqrt(number(diameter * tc, "Diameter times reference thickness", positive=True))
+    floor = ((1.3 if component == "Piping" else 2.5) if B31G_UNITS[units][0] == "mm" else
+             (.05 if component == "Piping" else .1))
+    required_distance = 1.8 * scale
+    width_limit = 2 * length * el / ec
+    result = dict(method=PART5_METHOD, level=level, units=units, component=component, diameter=diameter, reference=reference, fca=fca,
+                  local_fca=local_fca, tc=tc, minimum=minimum, ligament=ligament, rt=rt, length=length, width=width,
+                  width_limit=width_limit, discontinuity=discontinuity, required_distance=required_distance,
+                  minimum_ligament=floor, el=el, ec=ec, base_mawp=mawp, required_pressure=pressure,
+                  allowable_rsf=allowable, rsf=None, longitudinal_mawp=None, assessment_mawp=None, window=None,
+                  readings=readings)
+    issues = []
+    if ligament < floor or rt < .2:
+        issues.append("Remaining ligament or thickness ratio is below the screening limit")
+    if discontinuity < required_distance:
+        issues.append("Distance to a major structural discontinuity is below the screening limit")
+    if rt >= 1:
+        issues.append("The inputs show no effective local thinning")
+    if issues:
+        return dict(result, status=". ".join(issues))
+    if level == 1:
+        parameter, folias, rsf = _part5_strength(length, 1 - rt, scale)
+        result.update(parameter=parameter, folias=folias, rsf=rsf)
+    else:
+        window = _part5_weakest_window(positions, thicknesses, spacing, tc, local_fca, scale)
+        result.update(window=window, parameter=window["parameter"], folias=window["folias"], rsf=window["rsf"])
+    longitudinal_mawp = mawp * min(1.0, result["rsf"] / allowable)
+    result["longitudinal_mawp"] = longitudinal_mawp
+    final = longitudinal_mawp
+    if width > width_limit:
+        if vessel_allowable is None:
+            return dict(result, status="Circumferential extent requires a separate assessment or a verified allowable stress")
+        allowable_stress = number(vessel_allowable, "Allowable stress at the assessment temperature", positive=True)
+        se = allowable_stress * ec
+        if component == "Piping":
+            if pipe_y is None:
+                return dict(result, status="The wide-flaw straight-pipe check requires the verified B31.3 Y coefficient")
+            y = number(pipe_y, "Verified B31.3 Y coefficient", minimum=0)
+            outside = diameter + 2 * tc
+            if y > 1 or tc >= outside / 6 or longitudinal_mawp > .385 * se:
+                return dict(result, status="Outside the supported thin-wall straight-pipe equation")
+            required_wall = longitudinal_mawp * outside / (4 * (se + longitudinal_mawp * y))
+            result.update(pipe_outside_diameter=outside, pipe_y=y)
+        else:
+            if tc >= diameter / 4 or longitudinal_mawp > 1.25 * se:
+                return dict(result, status="Circumferential extent is outside the supported thin-vessel equation")
+            required_wall = longitudinal_mawp / (2 * se + .4 * longitudinal_mawp) * (diameter / 2)
+        result.update(vessel_allowable=allowable_stress, circumferential_required_wall=required_wall)
+        final = longitudinal_mawp * min(1.0, ligament / required_wall)
+        result["circumferential_mawp"] = final
+    status = ("Meets required pressure within supported checks" if pressure <= final
+              else "Reduced MAWP is below required pressure")
+    return dict(result, assessment_mawp=final, status=status)
+
+
+def b31g_printed_lookup(text, source, wall, depth, length):
+    """Read the assessor-selected Section 3 matrix, with depth rows and nominal wall columns."""
+    source = str(source or "").strip()
+    if not source:
+        raise ValueError("Record the edition and table identifier for this pipe-size range.")
+    wall = number(wall, "Nominal wall", positive=True)
+    depth = number(depth, "Maximum depth", minimum=0)
+    length = number(length, "Longitudinal extent", positive=True)
+    result = dict(table_source=source, nominal_wall=wall, measured_depth=depth, measured_length=length,
+                  selected_wall=None, selected_depth=None, allowable_length=None)
+    ratio = depth / wall
+    if ratio > .8:
+        return dict(result, status="Depth exceeds 80% of nominal wall. Table lookup is outside scope.")
+    if ratio <= .1:
+        return dict(result, status="No length limit under the Section 3 shallow-depth rule.")
+    rows = csv_rows(text)
+    if len(rows) < 2 or len(rows[0]) < 2 or rows[0][0].strip().lower() != "depth":
+        raise ValueError("Use depth as the first header followed by the printed nominal wall thicknesses.")
+    walls = [number(value, "Table wall", positive=True) for value in rows[0][1:]]
+    if any(len(row) != len(rows[0]) for row in rows[1:]):
+        raise ValueError("Each table depth row must contain a cell for every wall column.")
+    depths = [number(row[0], "Table depth", minimum=0) for row in rows[1:]]
+    if any(a >= b for a, b in zip(walls, walls[1:])) or any(a >= b for a, b in zip(depths, depths[1:])):
+        raise ValueError("Table walls and depths must each be strictly increasing.")
+    eligible_walls = [i for i, value in enumerate(walls) if value <= wall]
+    depth_row = next((i for i, value in enumerate(depths) if value >= depth), None)
+    if not eligible_walls or depth_row is None:
+        raise ValueError("The supplied table has no equal-or-thinner wall or equal-or-deeper depth.")
+    column = eligible_walls[-1]
+    cell = rows[depth_row + 1][column + 1].strip()
+    result.update(selected_wall=walls[column], selected_depth=depths[depth_row])
+    if cell.lower() == "no limit":
+        return dict(result, status="Printed cell specifies no length limit.")
+    if cell in ("", "-", "—", "...", "…"):
+        return dict(result, status="Selected cell has no tabulated allowable length.")
+    allowable = number(cell, "Printed allowable length", minimum=0)
+    status = "Within tabulated length" if length <= allowable else "Exceeds tabulated length"
+    return dict(result, allowable_length=allowable, status=status)
+
+
+def b31g_allowable_length(d_over_t, diameter, wall):
+    """Original-method maximum longitudinal extent; inf below 10% depth, None above 80%."""
+    if d_over_t <= 0.10:
+        return math.inf
+    if d_over_t > 0.80 + 1e-12:
+        return None
+    if d_over_t <= 0.175:
+        factor = 4.0
+    else:
+        factor = min(4.0, math.sqrt((d_over_t / (1.1 * d_over_t - 0.15)) ** 2 - 1))
+    return 1.12 * factor * math.sqrt(diameter * wall)
+
+
+def b31g_failure_stress(method, d_over_t, length, diameter, wall, flow):
+    z = length ** 2 / (diameter * wall)
+    if method == B31G_METHODS[0]:
+        if z <= 20:
+            folias = math.sqrt(1 + 0.8 * z)
+            stress = flow * (1 - 2 / 3 * d_over_t) / (1 - 2 / 3 * d_over_t / folias)
+        else:
+            folias = None
+            stress = flow * (1 - d_over_t)
+    else:
+        folias = math.sqrt(1 + 0.6275 * z - 0.003375 * z ** 2) if z <= 50 else 0.032 * z + 3.3
+        stress = flow * (1 - 0.85 * d_over_t) / (1 - 0.85 * d_over_t / folias)
+    return z, folias, stress
+
+
+def b31g_inputs(diameter, wall, smys, smts, flow, pressure, safety, units):
+    if units not in B31G_UNITS:
+        raise ValueError("Select a unit system.")
+    diameter = number(diameter, "Outside diameter", positive=True)
+    wall = number(wall, "Wall thickness", positive=True)
+    if wall >= diameter / 2:
+        raise ValueError("Wall thickness must be less than half the outside diameter.")
+    smys = number(smys, "SMYS", positive=True)
+    smts = None if smts in (None, "") else number(smts, "SMTS", positive=True)
+    if smts is not None and smts < smys:
+        raise ValueError("SMTS must not be below SMYS.")
+    flow = None if flow in (None, "") else number(flow, "User-defined flow stress", positive=True)
+    return dict(diameter=diameter, wall=wall, smys=smys, smts=smts, flow=flow, units=units,
+                pressure=number(pressure, "Operating pressure", minimum=0),
+                safety=number(safety, "Safety factor", minimum=1))
+
+
+def b31g_flow(method, pipe):
+    if pipe["flow"] is not None:
+        return pipe["flow"], "User-defined"
+    if method == B31G_METHODS[0]:
+        value, basis = 1.1 * pipe["smys"], "1.1 SMYS"
+    else:
+        value, basis = pipe["smys"] + B31G_UNITS[pipe["units"]][2], f"SMYS + {B31G_UNITS[pipe['units']][2]:g} {B31G_UNITS[pipe['units']][1]}"
+    if pipe["smts"] is not None and value > pipe["smts"]:
+        return pipe["smts"], basis + ", capped at SMTS"
+    return value, basis
+
+
+def b31g_level1(method, depth, length, pipe):
+    ratio = depth / pipe["wall"]
+    flow, _ = b31g_flow(method, pipe)
+    if ratio > 0.8 + 1e-12:
+        return [method, ratio, length, None, None, flow, None, None, None, None, None, None,
+                "Outside method: depth exceeds 80% of wall"]
+    z, folias, stress = b31g_failure_stress(method, ratio, length, pipe["diameter"], pipe["wall"], flow)
+    failure = 2 * stress * pipe["wall"] / pipe["diameter"]
+    safe = failure / pipe["safety"]
+    hoop = pipe["pressure"] * pipe["diameter"] / (2 * pipe["wall"])
+    ratio_p = None if pipe["pressure"] == 0 else safe / pipe["pressure"]
+    erf = pipe["pressure"] / safe
+    verdict = "Meets method criterion" if safe >= pipe["pressure"] else "Does not meet method criterion"
+    return [method, ratio, length, z, folias, flow, stress, failure, safe, hoop, ratio_p, erf, verdict]
+
+
+def b31g_flaw(diameter, wall, depth, length, smys, smts, flow, pressure, safety, units,
+              depth_uncertainty=None, length_uncertainty=None):
+    """Single-flaw Level 0 basis and Level 1 results for both methods, with optional sizing allowances."""
+    pipe = b31g_inputs(diameter, wall, smys, smts, flow, pressure, safety, units)
+    depth = number(depth, "Maximum depth", minimum=0)
+    length = number(length, "Longitudinal extent", positive=True)
+    depth_add = 0.0 if depth_uncertainty in (None, "") else number(depth_uncertainty, "Depth uncertainty", minimum=0)
+    length_add = 0.0 if length_uncertainty in (None, "") else number(length_uncertainty, "Length uncertainty", minimum=0)
+    depth_eff, length_eff = depth + depth_add * pipe["wall"], length + length_add
+    if depth_eff >= pipe["wall"]:
+        raise ValueError("Depth including uncertainty must be less than the wall thickness.")
+    ratio = depth_eff / pipe["wall"]
+    allowable = b31g_allowable_length(ratio, pipe["diameter"], pipe["wall"])
+    if allowable is None:
+        level0 = "Outside method: depth exceeds 80% of wall"
+    elif math.isinf(allowable):
+        level0 = "Depth at or below 10% of wall: no length limit in the original method"
+    else:
+        level0 = "Within allowable length" if length_eff <= allowable else "Exceeds allowable length"
+    level1 = [b31g_level1(method, depth_eff, length_eff, pipe) for method in B31G_METHODS]
+    return dict(pipe=pipe, depth=depth_eff, length=length_eff, d_over_t=ratio, level0_allowable=allowable,
+                level0=level0, level1=level1)
+
+
+def b31g_grid_profile(text, wall, spacing, first_row, last_row, first_column, last_column):
+    """Return the bounding station span and minimum thickness at each selected axial station."""
+    wall = number(wall, "Nominal wall", positive=True)
+    spacing = number(spacing, "Axial spacing", positive=True)
+    grid, _ = grid_analysis(text)
+    bounds = [number(value, label, positive=True) for value, label in zip(
+        (first_row, last_row, first_column, last_column),
+        ("First row", "Last row", "First column", "Last column"))]
+    if any(not value.is_integer() for value in bounds):
+        raise ValueError("Use whole-number grid indices.")
+    r1, r2, c1, c2 = map(int, bounds)
+    if not (1 <= r1 <= r2 <= len(grid) and 1 <= c1 < c2 <= len(grid[0])):
+        raise ValueError("Select a valid row range and at least two axial columns.")
+    length = number((c2 - c1) * spacing, "Bounding station span", positive=True)
+    profile = []
+    for column in range(c1 - 1, c2):
+        cells = [grid[row][column] for row in range(r1 - 1, r2)]
+        if any(value is None for value in cells):
+            raise ValueError(f"Column {column + 1} has a missing reading in the selected rows.")
+        thickness = min(cells)
+        profile.append([column + 1, column * spacing, r1 + cells.index(thickness), thickness,
+                        max(0.0, wall - thickness)])
+    if profile[0][-1] > 0 or profile[-1][-1] > 0:
+        raise ValueError("Select bounding axial stations with all readings at or above nominal wall.")
+    depth = max(row[-1] for row in profile)
+    if depth <= 0:
+        raise ValueError("The selected window contains no measured loss relative to nominal wall.")
+    return depth, length, profile
+
+
+def b31g_level0_curve(diameter, wall, points=120):
+    curve = []
+    for i in range(points + 1):
+        ratio = 0.10 + 0.70 * i / points
+        value = b31g_allowable_length(max(ratio, 0.1000001), diameter, wall)
+        curve.append((value, ratio))
+    return curve
+
+
+def b31g_level1_curve(method, pipe, max_length, points=120):
+    """Critical d/t against length where safe pressure equals operating pressure (bisection)."""
+    if pipe["pressure"] <= 0:
+        return []
+    curve = []
+    for i in range(1, points + 1):
+        length = max_length * i / points
+        def margin(ratio):
+            return b31g_level1(method, ratio * pipe["wall"], length, pipe)[8] - pipe["pressure"]
+        if margin(0.0) < 0:
+            continue
+        if margin(0.8) >= 0:
+            curve.append((length, 0.8))
+            continue
+        low, high = 0.0, 0.8
+        for _ in range(60):
+            mid = (low + high) / 2
+            low, high = (mid, high) if margin(mid) >= 0 else (low, mid)
+        curve.append((length, low))
+    return curve
+
+
+def ili_batch(text, diameter, wall, smys, smts, flow, pressure, safety, units, method, interaction,
+              depth_uncertainty=None, length_uncertainty=None):
+    """Group ILI anomalies whose axial and circumferential gaps are both within X*t, then assess each group.
+
+    Coordinates share the length unit of D. Circumferential positions are arc lengths from 0 to pi*D;
+    an anomaly may not cross the 0 position. Gaps are measured across the 0 position as well.
+    """
+    pipe = b31g_inputs(diameter, wall, smys, smts, flow, pressure, safety, units)
+    if method not in B31G_METHODS:
+        raise ValueError("Select a Level 1 method.")
+    limit = number(interaction, "Interaction multiplier", minimum=0) * pipe["wall"]
+    depth_add = 0.0 if depth_uncertainty in (None, "") else number(depth_uncertainty, "Depth uncertainty", minimum=0)
+    length_add = 0.0 if length_uncertainty in (None, "") else number(length_uncertainty, "Length uncertainty", minimum=0)
+    rows = csv_rows(text)
+    if not rows or tuple(field.strip().lower() for field in rows[0]) != ILI_COLUMNS:
+        raise ValueError("Use this header: " + ",".join(ILI_COLUMNS))
+    if not 1 <= len(rows) - 1 <= 20_000:
+        raise ValueError("Enter between 1 and 20,000 anomalies.")
+    circumference = math.pi * pipe["diameter"]
+    defects, seen = [], set()
+    for index, record in enumerate(rows[1:], 2):
+        try:
+            if len(record) != len(ILI_COLUMNS) or not record[0].strip():
+                raise ValueError("Row is incomplete.")
+            label = record[0].strip()
+            if label in seen:
+                raise ValueError(f"Duplicate defect_id {label}.")
+            seen.add(label)
+            a1, a2, c1, c2, depth = (number(v, f, minimum=0) for f, v in zip(ILI_COLUMNS[1:], record[1:]))
+            if a2 < a1 or c2 < c1:
+                raise ValueError("End positions must not precede start positions.")
+            if c2 > circumference:
+                raise ValueError(f"Circumferential end exceeds the circumference ({circumference:.6g}).")
+            if depth >= pipe["wall"]:
+                raise ValueError("Depth must be less than the wall thickness.")
+            defects.append((label, a1, a2, c1, c2, depth))
+        except ValueError as error:
+            raise ValueError(f"Row {index}: {error}") from None
+    parent = list(range(len(defects)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    order = sorted(range(len(defects)), key=lambda i: defects[i][1])
+    for position, i in enumerate(order):
+        _, a1, a2, c1, c2, _ = defects[i]
+        for j in order[position + 1:]:
+            _, b1, b2, d1, d2, _ = defects[j]
+            if b1 - a2 > limit:
+                break
+            direct = max(0.0, max(c1, d1) - min(c2, d2))
+            around = max(0.0, min(c1, d1) + circumference - max(c2, d2))
+            if min(direct, around) <= limit:
+                parent[root(j)] = root(i)
+    groups = {}
+    for i in range(len(defects)):
+        groups.setdefault(root(i), []).append(i)
+    results, membership = [], {}
+    for number_, members in enumerate(sorted(groups.values(), key=lambda m: min(defects[i][1] for i in m)), 1):
+        start = min(defects[i][1] for i in members)
+        end = max(defects[i][2] for i in members)
+        depth = min(max(defects[i][5] for i in members) + depth_add * pipe["wall"], pipe["wall"] * 0.999999)
+        length = max(end - start, 0.0) + length_add
+        ratio = depth / pipe["wall"]
+        allowable = b31g_allowable_length(ratio, pipe["diameter"], pipe["wall"])
+        if allowable is None:
+            level0 = "Outside method (>80% wall)"
+        elif math.isinf(allowable):
+            level0 = "No length limit (<=10% wall)"
+        else:
+            level0 = "Within" if length <= allowable else "Exceeds"
+        if length <= 0:
+            level1 = [None] * 12 + ["Zero-length group: enter a measured length"]
+        else:
+            level1 = b31g_level1(method, depth, length, pipe)
+        names = ";".join(defects[i][0] for i in sorted(members, key=lambda k: defects[k][1]))
+        for i in members:
+            membership[defects[i][0]] = f"G{number_}"
+        results.append([f"G{number_}", names, start, end, length, depth, ratio,
+                        None if allowable is None or math.isinf(allowable) else allowable, level0,
+                        level1[7], level1[8], level1[11], level1[12]])
+    return defects, membership, results, pipe

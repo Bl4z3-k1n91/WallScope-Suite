@@ -1,0 +1,4 @@
+case,diameter_in,wall_in,smys_psi,operating_psi,safety_factor,depth_in,length_in,original_failure_stress_psi,modified_failure_stress_psi,meets_criterion
+P1,24,0.313,52000,976,1.39,0.060,8,52280,55563,yes
+P2,24,0.313,52000,976,1.39,0.190,1,55344,59507,yes
+P1;P2,24,0.313,52000,976,1.39,0.190,9.9,38682,36411,no

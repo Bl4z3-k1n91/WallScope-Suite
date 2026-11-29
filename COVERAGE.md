@@ -5,16 +5,16 @@ This release runs locally and processes inspection data. The right column tracks
 | Area | Available here | Still needed |
 |---|---|---|
 | Brittle fracture | Temperature margin from supplied MAT | Levels 1–3, operating envelopes, Master Curve/Charpy, weld residual stress |
-| Thickness and corrosion | Grids, profiles, loss maps, and CSV export | API 579 Part 5, ASME B31G screening and batch interaction, single- and dual-surface FEA |
-| Pitting | Measured pit geometry and ligament review | Part 6 Level 1/2, image detection, pit interaction and FEA |
+| Thickness and corrosion | Thickness grids, B31G Level 1 and printed Level 0 table import, ILI grouping, and grid-to-flaw extraction. Part 5 covers wider flaws in eligible thin ASME VIII-1 vessels and calculates a Level 2 pressure envelope from fixed section loads and verified section properties. | Automated flaw-section properties, broader benchmarks, pressure-dependent loading and other flaw geometries |
+| Pitting | Chart screening, circumferential and calculated longitudinal stress checks, localized vessels and straight pipe, derived non-overlap layers, opposing-footprint screening, and 3D Abaqus mesh export. | Overlapping-pit collapse and mesh convergence benchmarks, other geometries, and image detection |
 | HIC | Indication dimensions and location plot | Part 7/9 flaw grouping, FAD, engineering batch assessment |
-| Out-of-roundness | Radial deviation survey | Fourier, bending stress and remaining strength calculations, Abaqus generation |
+| Out-of-roundness | Radial survey and Abaqus/Standard S4R input deck with uniform internal pressure | Solver verification, Fourier reconstruction, bending stress and remaining strength assessment |
 | Dent and gouge | Geometry and ligament review | API 1183 and Part 12 methods, caliper interpolation, combined geometry, Abaqus material cards |
 | Bulge and nozzle | Radial survey and nozzle register | Parametric meshing, 3D geometry and Abaqus export |
 | Fracture | Ratios from supplied loads and material values | Seven Method A geometries, Method C J-integral/FAD, Abaqus crack generator |
 | Creep | Exposure fractions using supplied rupture times | Code-based Levels 1–3, material models and Fortran subroutine generation |
 | Fire damage | Baseline hardness comparison | Allowable stress, maximum pressure, hardness conversion and nozzle reinforcement |
 | Fatigue | Cumulative usage from supplied cycle counts | S–N data, crack-growth and batch ILI evaluation, Method C load cases |
-| Tank shell | Paired surveys, welded whole-course product-load thickness, saved-value reconciliation, and conditional location life and external inspection intervals | Governing tank-wide assessment, other load cases, and independent engineering validation |
+| Tank shell | Original and WallScope design-sheet import, paired surveys, whole-course product-load thickness, visual and UT interval scenarios, equipment check, and governing assessment CSV. Checked against two published courses. | Reconcile the original workbook equipment records, verify the asset assessment basis, and evaluate additional load cases separately |
 
 Code-based acceptance methods need the applicable standards editions and independent benchmark cases before use.
