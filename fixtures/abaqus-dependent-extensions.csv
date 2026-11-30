@@ -1,0 +1,6 @@
+case,quantity,units,coarse,refined_or_reversal,reference
+edge_elastic,mid_thickness_outer_k,MPa sqrt(mm),434.9,448.8,469.14658
+edge_plastic,mid_thickness_outer_j,N/mm,13.7,14.76,
+contact_liftoff,midspan_vertical_displacement,m,-0.030818176,0.013903616,
+contact_liftoff,compressed_shoulder_nodes,count,24,0,
+contact_liftoff,first_preloaded_frequency,Hz,0.8899,,

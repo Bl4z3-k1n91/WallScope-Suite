@@ -1,0 +1,5 @@
+mesh,nodes,elements,k_contour_3_mpa_sqrt_mm,k_contour_6_mpa_sqrt_mm,k_contour_7_mpa_sqrt_mm,j_contour_3_n_per_mm,j_contour_6_n_per_mm,j_contour_7_n_per_mm,method_c_limit_mpa
+full_2,879,504,448.8,,,14.76,,,
+half_1,210,108,434.9,433.6,-471.3,13.70,12.63,15.28,
+half_2,456,252,448.8,453.9,470.1,14.76,16.23,17.00,161.2090625
+half_3,756,432,459.2,455.2,456.0,16.63,17.16,17.31,162.396948

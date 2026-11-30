@@ -5,3 +5,4 @@ __pycache__/
 /fractaproject-archive.zip
 .env
 .env.local
+~$*.xlsx

@@ -1,0 +1,4 @@
+case,midspan_deflection_m,first_frequency_hz,second_frequency_hz,third_frequency_hz,ki_contour_1_mpa_sqrt_mm,ki_contour_2_mpa_sqrt_mm,ki_contour_3_mpa_sqrt_mm
+cracked_plate,,,,,370.3,395.0,399.3
+free_span,0.027496781,2.0006,7.9655,17.787,,,
+spring_span,0.030818176,0.8899,1.9197,3.5523,,,

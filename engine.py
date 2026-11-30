@@ -3,6 +3,7 @@
 import csv
 import io
 import math
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
@@ -619,6 +620,74 @@ PART6_COUPLE_RESULTS = (*PART6_COUPLE_COLUMNS, "ligament_i", "ligament_j", "rwt_
                         "diameter_limit_i", "diameter_limit_j", "net_ligament_fraction", "ligament_efficiency",
                         "couple_rsf", "screening")
 PART6_PIT_COLUMNS = ("pit", "axial", "circumferential", "diameter", "depth")
+PART6_IMAGE_RESULTS = (*PART6_PIT_COLUMNS, "pixel_count", "footprint_area", "status")
+
+
+def part6_detect_depth_image(pixels, width, height, pitch_axial, pitch_circumferential, depth_scale,
+                             depth_offset, threshold, axial_origin=0, circumferential_origin=0, nodata=None):
+    """Find connected pits in a calibrated, unwrapped depth raster."""
+    if width < 3 or height < 3 or not 9 <= width * height <= 4_000_000:
+        raise ValueError("Use an image with at least 3 pixels per axis and at most 4 million pixels.")
+    dy = number(pitch_axial, "Axial pixel pitch", positive=True)
+    dx = number(pitch_circumferential, "Circumferential pixel pitch", positive=True)
+    scale = number(depth_scale, "Depth per image count", positive=True)
+    offset = number(depth_offset, "Depth offset")
+    threshold = number(threshold, "Minimum pit depth", positive=True)
+    y0 = number(axial_origin, "Axial origin")
+    x0 = number(circumferential_origin, "Circumferential origin")
+    nodata = number(nodata, "No-data image value") if nodata is not None else None
+    # 0 sound, 1 above threshold, 2 unavailable, 3 assigned to a pit.
+    mask = bytearray(width * height)
+    for i, count in enumerate(pixels):
+        if i >= len(mask):
+            raise ValueError("Raster dimensions do not match the pixel count.")
+        depth = float(count) * scale + offset
+        if count == nodata or not math.isfinite(depth):
+            mask[i] = 2
+        elif depth >= threshold:
+            mask[i] = 1
+        elif depth < 0:
+            raise ValueError("Calibrated depths must be nonnegative. Check the calibration and no-data value.")
+    if len(pixels) != len(mask):
+        raise ValueError("Raster dimensions do not match the pixel count.")
+    if 2 in mask and all(value == 2 for value in mask):
+        raise ValueError("The depth raster contains no calibrated readings.")
+
+    results = []
+    for index, value in enumerate(mask):
+        if value != 1:
+            continue
+        if len(results) == 2000:
+            raise ValueError("Detected more than 2,000 regions. Review the threshold or crop the inspection patch.")
+        queue = [index]
+        mask[index] = 3
+        y, x = divmod(index, width)
+        top = bottom = y
+        left = right = x
+        peak = 0.0
+        edge = gap = False
+        size = 0
+        while queue:
+            cell = queue.pop()
+            y, x = divmod(cell, width)
+            peak = max(peak, pixels[cell] * scale + offset)
+            top, bottom = min(y, top), max(y, bottom)
+            left, right = min(x, left), max(x, right)
+            edge |= x in (0, width - 1) or y in (0, height - 1)
+            size += 1
+            for oy in range(max(0, y-1), min(height, y+2)):
+                for ox in range(max(0, x-1), min(width, x+2)):
+                    neighbor = oy * width + ox
+                    if mask[neighbor] == 2:
+                        gap = True
+                    elif mask[neighbor] == 1:
+                        mask[neighbor] = 3
+                        queue.append(neighbor)
+        diameter = math.hypot((bottom - top + 1) * dy, (right - left + 1) * dx)
+        issues = [label for flag, label in ((edge, "Touches image edge"), (gap, "Adjacent to missing data")) if flag]
+        results.append([f"P{len(results) + 1}", y0 + (top + bottom) * dy / 2, x0 + (left + right) * dx / 2,
+                        diameter, peak, size, size * dx * dy, " / ".join(issues) or "Complete footprint"])
+    return results
 
 
 def part6_pair_nearest(text):
@@ -843,7 +912,7 @@ def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns
 
 def part5_combined_stress_check(text, material_allowable, allowable_rsf):
     """Check supplied Point A and B stresses under §5.4.3.4."""
-    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, 3)
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, 1.5)
 
 
 def part6_longitudinal_check(text, material_allowable, allowable_rsf):
@@ -857,6 +926,9 @@ PART5_SECTION_FIELDS = (
 )
 PART5_ACTION_COLUMNS = ("case", "type", "axial_force", "moment_x", "moment_y", "torsion", "shear_force",
                         "compression_allowable")
+PART5_PRESSURE_ACTION_COLUMNS = (*PART5_ACTION_COLUMNS,
+                                 *(f"{field}_per_pressure" for field in PART5_ACTION_COLUMNS[2:-1]))
+PART5_PATH_COLUMNS = (*PART5_ACTION_COLUMNS[:2], "pressure", *PART5_ACTION_COLUMNS[2:])
 PART5_PRESSURE_RESULTS = ("case", "type", "point", "hoop_stress", "longitudinal_stress", "shear", "equivalent_stress",
                           "equivalent_stress_allowable", "case_pressure_min", "case_pressure_max")
 PART6_ACTION_COLUMNS = ("case", "type", "axial_force", "bending_moment", "torsion", "shear_force",
@@ -864,27 +936,40 @@ PART6_ACTION_COLUMNS = ("case", "type", "axial_force", "bending_moment", "torsio
 PART6_DERIVED_RESULTS = (*PART6_LOAD_COLUMNS, "equivalent_stress", "equivalent_stress_allowable", "status", "fiber")
 
 
-def _section_load_rows(text, columns):
+def _section_load_data(text, columns, pressure_columns=()):
     rows = csv_rows(text)
-    if not rows or tuple(field.strip().lower() for field in rows[0]) != columns:
+    header = tuple(field.strip().lower() for field in rows[0]) if rows else ()
+    has_slopes = bool(pressure_columns) and header == pressure_columns
+    if header != columns and not has_slopes:
         raise ValueError("Use this section loads header: " + ",".join(columns))
     if not 1 <= len(rows) - 1 <= 2000:
         raise ValueError("Enter 1 to 2,000 load cases.")
     seen = set()
     for line, row in enumerate(rows[1:], 2):
-        if len(row) != len(columns) or not row[0].strip() or row[0].strip() in seen or row[1].strip().lower() not in ("weight", "weight+thermal"):
+        if len(row) != len(header) or not row[0].strip() or row[0].strip() in seen or row[1].strip().lower() not in ("weight", "weight+thermal"):
             raise ValueError(f"Row {line}: supply a unique case and type weight or weight+thermal.")
         case = row[0].strip()
         seen.add(case)
-        values = [number(value, field) for value, field in zip(row[2:-1], columns[2:-1])]
-        compression = None if not row[-1].strip() else number(row[-1], "Compression allowable", positive=True)
-        yield case, row[1].strip().lower(), values, compression
+        values = [number(row[index], columns[index]) for index in range(2, len(columns) - 1)]
+        compression_cell = row[len(columns) - 1].strip()
+        compression = number(compression_cell, "Compression allowable", positive=True) if compression_cell else None
+        slopes = [number(value, field) for value, field in zip(row[len(columns):], header[len(columns):])]
+        yield case, row[1].strip().lower(), values, compression, slopes
 
 
-def _pressure_stress_interval(hoop, axial, slope, shear, limit):
+def _section_load_rows(text, columns):
+    for case, kind, values, compression, _ in _section_load_data(text, columns):
+        yield case, kind, values, compression
+
+
+def part5_section_load_rows(text):
+    return _section_load_data(text, PART5_ACTION_COLUMNS, PART5_PRESSURE_ACTION_COLUMNS)
+
+
+def _pressure_stress_interval(hoop, axial, slope, shear, limit, shear_slope=0, hoop_initial=0):
     """Pressure fraction interval satisfying the equivalent stress limit for affine stresses."""
-    initial = tuple(value / limit for value in _plane_stress(0, axial, shear))
-    change = tuple(value / limit for value in _plane_stress(hoop, slope, 0))
+    initial = tuple(value / limit for value in _plane_stress(hoop_initial, axial, shear))
+    change = tuple(value / limit for value in _plane_stress(hoop, slope, shear_slope))
     change_norm = math.hypot(*change)
     if not change_norm:
         return (-math.inf, math.inf) if math.hypot(*initial) <= 1 else (math.inf, -math.inf)
@@ -897,31 +982,126 @@ def _pressure_stress_interval(hoop, axial, slope, shear, limit):
     return (-parallel - half_range) / change_norm, (-parallel + half_range) / change_norm
 
 
-def part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, allowable_rsf):
-    """Level 2 pressure envelope from verified section properties and fixed section actions."""
-    a = number(material_allowable, "Material allowable stress", positive=True)
-    rsfa = number(allowable_rsf, "Allowable RSF", positive=True)
-    cap = number(pressure_cap, "Verified pressure cap", positive=True)
-    if rsfa > 1:
-        raise ValueError("Allowable RSF must be at most 1.")
-    if set(section) != set(PART5_SECTION_FIELDS):
+def _part5_arc_range(arcs, arm_x, arm_y, initial, slopes):
+    endpoints = [(radius, left, right, math.cos(left), math.sin(left), math.cos(right), math.sin(right))
+                 for radius, left, right in arcs]
+
+    def axial_range(fraction):
+        membrane, bend_x, bend_y = (a + b * fraction for a, b in zip(initial, slopes))
+        center = membrane + arm_y * bend_x + arm_x * bend_y
+        peak = math.atan2(bend_y, bend_x)
+        valley = peak - math.copysign(math.pi, peak)
+        magnitude = math.hypot(bend_x, bend_y)
+        low, high = math.inf, -math.inf
+        for radius, left, right, cl, sl, cr, sr in endpoints:
+            a = radius * (bend_x * cl + bend_y * sl)
+            b = radius * (bend_x * cr + bend_y * sr)
+            low = min(low, -radius * magnitude if left <= valley <= right else min(a, b))
+            high = max(high, radius * magnitude if left <= peak <= right else max(a, b))
+        return center + low, center + high
+
+    return axial_range
+
+
+def _part5_arc_check(case, kind, axial_range, hoop_initial, hoop, tau, tau_slope, limit, compression):
+    """Intersect the stress limits over the flaw boundaries."""
+
+    if compression is None and min(axial_range(0)[0], axial_range(1)[0]) < 0:
+        raise ValueError(f"{case}: supply an independently established compression allowable for the flaw arc.")
+
+    def equivalent(fraction, axial):
+        return math.hypot(*_plane_stress(hoop_initial + hoop * fraction, axial, tau + tau_slope * fraction))
+
+    def excess(fraction):
+        low, high = axial_range(fraction)
+        value = max(equivalent(fraction, low), equivalent(fraction, high)) / limit - 1
+        return max(value, -low / compression - 1) if compression is not None else value
+
+    lo, hi = 0.0, 1.0
+    # The max of the pointwise stress margins is convex over the pressure segment.
+    ends = (excess(lo), excess(hi))
+    if max(ends) > 0:
+        left, right = lo, hi
+        middle = lo if ends[0] <= ends[1] else hi
+        if min(ends) > 0:
+            for _ in range(64):
+                m1 = (2 * left + right) / 3
+                m2 = (left + 2 * right) / 3
+                if excess(m1) <= excess(m2):
+                    right = m2
+                else:
+                    left = m1
+            middle = min((middle, (left + right) / 2), key=excess)
+        if excess(middle) > 0:
+            lo, hi = math.inf, -math.inf
+        else:
+            for end in (0.0, 1.0):
+                if excess(end) <= 0:
+                    continue
+                passing, failing = middle, end
+                for _ in range(56):
+                    trial = (passing + failing) / 2
+                    if excess(trial) <= 0:
+                        passing = trial
+                    else:
+                        failing = trial
+                if end == 0:
+                    lo = passing
+                else:
+                    hi = passing
+
+    return [(case, kind, label, lambda fraction, index=index: axial_range(fraction)[index],
+             0, tau, tau_slope, limit, lo, hi)
+            for index, label in enumerate(("Arc minimum axial", "Arc maximum axial"))]
+
+
+def _part5_affine_pressure(section, actions, start, end, a, rsfa, flaw_arc, irregular):
+    coordinates = {"x_a", "y_a", "x_b", "y_b"}
+    fields = set(PART5_SECTION_FIELDS) - coordinates if irregular else set(PART5_SECTION_FIELDS)
+    if set(section) != fields:
         raise ValueError("Supply all Part 5 section properties and analysis factors.")
-    signed = {"x_a", "y_a", "x_b", "y_b", "force_arm", "pressure_arm"}
-    s = {key: number(section[key], key, positive=key not in signed) for key in PART5_SECTION_FIELDS}
+    signed = coordinates | {"force_arm", "pressure_arm"}
+    s = {key: number(value, key, positive=key not in signed) for key, value in section.items()}
     if s["circumferential_efficiency"] > 1:
         raise ValueError("Circumferential efficiency must be at most 1.")
     stress_factor = s["longitudinal_stress_factor"] / s["circumferential_efficiency"]
-    hoop = cap * s["hoop_per_pressure"]
+    span = end - start
+    def physical_pressure(fraction):
+        if fraction == 0:
+            return start
+        if fraction == 1:
+            return end
+        return start + fraction * span
+
+    hoop_initial, hoop = start * s["hoop_per_pressure"], span * s["hoop_per_pressure"]
     cases = []
-    for case, kind, (force, mx, my, torsion, shear), compression in _section_load_rows(loads, PART5_ACTION_COLUMNS):
-        tau = torsion / (2 * s["torsion_area"] * s["ligament"]) + shear / s["net_area"]
-        limit = (1 if kind == "weight" else 3) * a / rsfa
-        for point in ("a", "b"):
-            yi = s[f"y_{point}"] / s["ix"]
-            xi = s[f"x_{point}"] / s["iy"]
-            axial = stress_factor * (force / s["net_area"] + yi * (mx + force * s["force_arm"]) + xi * my)
-            slope = stress_factor * cap * s["pressure_area"] * (1 / s["net_area"] + yi * s["pressure_arm"])
-            lo, hi = _pressure_stress_interval(hoop, axial, slope, tau, limit)
+    area = s["net_area"]
+    initial_thrust, thrust_slope = start * s["pressure_area"], span * s["pressure_area"]
+    torque_area = 2 * s["torsion_area"] * s["ligament"]
+    product, arm_x, pressure_arm_x, arcs = irregular or (0, 0, 0, ())
+    ix, iy = s["ix"], s["iy"]
+    cross_x, cross_y = product / ix, product / iy
+    determinant_ratio = number(1 - cross_x * cross_y, "Section inertia tensor determinant ratio", positive=True)
+
+    def bending(force, mx, my, thrust):
+        moment_x = (mx + force * s["force_arm"] + thrust * s["pressure_arm"]) / ix
+        moment_y = (my + force * arm_x + thrust * pressure_arm_x) / iy
+        return (stress_factor * (moment_x - cross_x * moment_y) / determinant_ratio,
+                stress_factor * (moment_y - cross_y * moment_x) / determinant_ratio)
+
+    for case, kind, (force, mx, my, torsion, shear), compression, slopes in actions:
+        df, dmx, dmy, dt, dv = (span * value for value in (slopes or [0] * 5))
+        tau, tau_slope = torsion / torque_area + shear / area, dt / torque_area + dv / area
+        limit = (1 if kind == "weight" else 1.5) * a / rsfa
+        membrane = stress_factor * (force + initial_thrust) / area
+        membrane_slope = stress_factor * (df + thrust_slope) / area
+        bend_x, bend_y = bending(force, mx, my, initial_thrust)
+        bend_x_slope, bend_y_slope = bending(df, dmx, dmy, thrust_slope)
+        for point in (() if irregular else ("a", "b")):
+            x, y = s[f"x_{point}"], s[f"y_{point}"]
+            axial = membrane + y * bend_x + x * bend_y
+            slope = membrane_slope + y * bend_x_slope + x * bend_y_slope
+            lo, hi = _pressure_stress_interval(hoop, axial, slope, tau, limit, tau_slope, hoop_initial)
             if min(axial, axial + slope) < 0:
                 if compression is None:
                     raise ValueError(f"{case}: supply an independently established compression allowable.")
@@ -932,18 +1112,117 @@ def part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, 
                     hi = min(hi, (-compression - axial) / slope)
                 elif axial < -compression:
                     lo, hi = math.inf, -math.inf
-            cases.append((case, kind, point.upper(), axial, slope, tau, limit, lo, hi))
+            cases.append((case, kind, point.upper(), axial, slope, tau, tau_slope, limit, lo, hi))
+        case_arcs = arcs
+        if flaw_arc is not None and (my != 0 or dmy != 0):
+            radius, half_angle = flaw_arc
+            case_arcs = ((radius, -half_angle, half_angle),)
+        if case_arcs:
+            axial_range = _part5_arc_range(case_arcs, arm_x, s["force_arm"], (membrane, bend_x, bend_y),
+                                           (membrane_slope, bend_x_slope, bend_y_slope))
+            arc = _part5_arc_check(case, kind, axial_range, hoop_initial, hoop, tau, tau_slope, limit,
+                                   None if compression is None else min(a, compression))
+            cases.extend(arc)
     first = max(0.0, max(row[-2] for row in cases))
     last = min(1.0, min(row[-1] for row in cases))
-    feasible = first <= last and last > 0
+    feasible = first <= last and physical_pressure(last) > 0
     fraction = last if feasible else 1.0
-    rows = [[case, kind, point, hoop * fraction, axial + slope * fraction, tau,
-             math.hypot(*_plane_stress(hoop * fraction, axial + slope * fraction, tau)), limit,
-             max(0.0, lo) * cap if max(0.0, lo) <= min(1.0, hi) else None,
-             min(1.0, hi) * cap if max(0.0, lo) <= min(1.0, hi) else None]
-            for case, kind, point, axial, slope, tau, limit, lo, hi in cases]
-    return dict(pressure_cap=cap, pressure_limit=last * cap if feasible else None,
-                minimum_pressure=first * cap if feasible else None, report_pressure=fraction * cap), rows
+    rows = []
+    for case, kind, point, axial, slope, tau, tau_slope, limit, lo, hi in cases:
+        longitudinal = axial(fraction) if callable(axial) else axial + slope * fraction
+        shear = tau + tau_slope * fraction
+        point_feasible = max(0.0, lo) <= min(1.0, hi)
+        hoop_stress = hoop_initial + hoop * fraction
+        rows.append([case, kind, point, hoop_stress, longitudinal, shear,
+                     math.hypot(*_plane_stress(hoop_stress, longitudinal, shear)), limit,
+                     physical_pressure(max(0.0, lo)) if point_feasible else None,
+                     physical_pressure(min(1.0, hi)) if point_feasible else None])
+    return dict(pressure_cap=end, pressure_limit=physical_pressure(last) if feasible else None,
+                minimum_pressure=physical_pressure(first) if feasible else None, report_pressure=physical_pressure(fraction)), rows
+
+
+def _part5_load_paths(records, cap):
+    cases = {}
+    if not 2 <= len(records) <= 2000:
+        raise ValueError("Enter 2 to 2,000 tabulated pressure load rows.")
+    for record in records:
+        if len(record) != len(PART5_PATH_COLUMNS):
+            raise ValueError("Each load-path row needs a pressure and all five load components.")
+        case, kind, pressure, *values, compression = (cell.strip() for cell in record)
+        kind = kind.lower()
+        if not case or kind not in ("weight", "weight+thermal"):
+            raise ValueError("Each load-path row needs a case name and a supported type.")
+        pressure = number(pressure, "Load-path pressure", minimum=0)
+        compression = number(compression, "Compression allowable", positive=True) if compression else None
+        values = tuple(number(value, field) for value, field in zip(values, PART5_ACTION_COLUMNS[2:-1]))
+        basis, stations = cases.setdefault(case, ((kind, compression), {}))
+        if basis != (kind, compression) or pressure in stations:
+            raise ValueError(f"{case}: keep the load type and compression allowable constant and use unique pressures.")
+        stations[pressure] = values
+    result = {}
+    for case, ((kind, compression), stations) in cases.items():
+        pressures = sorted(stations)
+        if pressures[0] != 0 or pressures[-1] != cap:
+            raise ValueError(f"{case}: include pressure knots at zero and at the specified pressure cap.")
+        result[case] = [(start, end, (case, kind, stations[start], compression,
+                                    tuple(number((right - left) / (end - start), "Load-path slope")
+                                          for left, right in zip(stations[start], stations[end]))))
+                        for start, end in zip(pressures, pressures[1:])]
+    return result
+
+
+def _part5_intersect_ranges(left, right):
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        lo, hi = max(left[i][0], right[j][0]), min(left[i][1], right[j][1])
+        if lo <= hi and hi > 0:
+            if result and lo <= result[-1][1]:
+                result[-1] = (result[-1][0], hi)
+            else:
+                result.append((lo, hi))
+        if left[i][1] <= right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
+def part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, allowable_rsf, *,
+                             flaw_arc=None, irregular=None):
+    """Level 2 pressure envelope with fixed, affine or tabulated supplemental actions."""
+    a = number(material_allowable, "Material allowable stress", positive=True)
+    rsfa = number(allowable_rsf, "Allowable RSF", positive=True)
+    cap = number(pressure_cap, "Verified pressure cap", positive=True)
+    if rsfa > 1:
+        raise ValueError("Allowable RSF must be at most 1.")
+    records = csv_rows(loads or "")
+    if not records or tuple(cell.strip().lower() for cell in records[0]) != PART5_PATH_COLUMNS:
+        return _part5_affine_pressure(section, part5_section_load_rows(loads or ""), 0, cap, a, rsfa, flaw_arc, irregular)
+
+    paths = _part5_load_paths(records[1:], cap)
+    intervals = [(0, cap)]
+    case_intervals = {}
+    for case, segments in paths.items():
+        available = []
+        for start, end, action in segments:
+            result, _ = _part5_affine_pressure(section, (action,), start, end, a, rsfa, flaw_arc, irregular)
+            if result["pressure_limit"] is not None:
+                available.append((result["minimum_pressure"], result["pressure_limit"]))
+        case_intervals[case] = _part5_intersect_ranges([(0, cap)], available)
+        intervals = _part5_intersect_ranges(intervals, case_intervals[case])
+    lower, upper = intervals[-1] if intervals else (None, None)
+    pressure = cap if upper is None else upper
+    rows = []
+    for case, segments in paths.items():
+        start, _, (name, kind, base, compression, slopes) = next(s for s in segments if s[1] >= pressure)
+        values = tuple(value + (pressure - start) * slope for value, slope in zip(base, slopes))
+        _, report = _part5_affine_pressure(section, [(name, kind, values, compression, ())],
+                                           pressure, pressure, a, rsfa, flaw_arc, irregular)
+        case_range = next((band for band in case_intervals[case] if band[0] <= pressure <= band[1]), (None, None))
+        rows.extend([*row[:-2], *case_range] for row in report)
+    return dict(pressure_cap=cap, pressure_limit=upper, minimum_pressure=lower, report_pressure=pressure,
+                feasible_pressure_intervals=intervals), rows
 
 
 def part6_stresses_from_loads(loads, diameter, future_wall, rsf, face, pressure, efficiency, material_allowable, allowable_rsf):
@@ -1019,10 +1298,163 @@ def part6_detect_overlap(text, tc):
 
 
 PART6_MESH_COLUMNS = ("axial", "angle_deg", "inside_depth", "outside_depth")
+PART6_RIKS_COLUMNS = ("arc_length", "load_factor", "radial_displacement")
+PART6_MESH_COMPARE_COLUMNS = ("mesh", "pressure_at_band_start", "pressure_at_band_end", "pressure_minimum",
+                             "pressure_maximum", "pressure_variation_percent")
+PART6_TEST_TRACE_COLUMNS = ("radial_displacement", "pressure")
+PART6_TEST_COMPARE_COLUMNS = ("radial_displacement", "measured_pressure", "predicted_pressure", "error_percent")
+PART6_LIMIT_COMPARE_COLUMNS = ("radial_displacement", "reference_limit_pressure", "predicted_pressure", "error_percent")
+
+
+def part6_riks_pressure_trace(text, reference_pressure):
+    """Convert Abaqus Riks history to actual bore pressure without interpreting collapse."""
+    pressure = number(reference_pressure, "Deck reference bore pressure", positive=True)
+    records = csv_rows(text or "")
+    if not records or tuple(field.strip().lower() for field in records[0]) != PART6_RIKS_COLUMNS:
+        raise ValueError("Use this Riks history header: " + ",".join(PART6_RIKS_COLUMNS))
+    if not 2 <= len(records) - 1 <= 10000 or any(len(row) != 3 for row in records[1:]):
+        raise ValueError("Supply 2 to 10,000 complete history rows.")
+    rows = []
+    for arc, factor, displacement in records[1:]:
+        arc = number(arc, "Arc length", minimum=0)
+        if rows and arc <= rows[-1][0]:
+            raise ValueError("Riks history arc length must increase.")
+        factor = number(factor, "Load factor")
+        displacement = number(displacement, "Radial displacement")
+        rows.append([arc, factor, displacement, number(pressure * factor, "Bore pressure")])
+    peak = max(row[-1] for row in rows)
+    if peak <= 0:
+        raise ValueError("The Riks history must contain positive bore pressure.")
+    return dict(peak_recorded_pressure=peak, final_pressure=rows[-1][-1],
+                final_radial_displacement=rows[-1][2], reference_pressure=pressure), rows
+
+
+def _part6_riks_restrict_band(rows, lower, upper):
+    samples = []
+    for left, right in zip(rows, rows[1:]):
+        u, p = left[2:]
+        v, q = right[2:]
+        if not samples:
+            if not u <= lower < v:
+                continue
+            samples.append((lower, p + (q - p) * (lower - u) / (v - u)))
+        if v < u or (v == u and q != p):
+            raise ValueError("The loading branch reverses inside the displacement band.")
+        if v >= upper and v > u:
+            samples.append((upper, p + (q - p) * (upper - u) / (v - u)))
+            if min(pressure for _, pressure in samples) <= 0:
+                raise ValueError("Use a displacement band with positive bore pressure.")
+            return samples
+        if v > u:
+            samples.append((v, q))
+    raise ValueError("The loading trace does not span the selected displacement band.")
+
+
+def _part6_band_pressure(displacement, trace):
+    positions, pressure = trace
+    i = bisect_left(positions, displacement)
+    if positions[i] == displacement:
+        return pressure[i]
+    fraction = (displacement - positions[i - 1]) / (positions[i] - positions[i - 1])
+    return pressure[i - 1] + fraction * (pressure[i] - pressure[i - 1])
+
+
+def part6_compare_riks_meshes(coarse, fine, reference_pressure, displacement_start, displacement_end, tolerance):
+    """Compare two loading traces over the same observed radial displacement band."""
+    lo = number(displacement_start, "Displacement band start", minimum=0)
+    hi = number(displacement_end, "Displacement band end", positive=True)
+    tol = number(tolerance, "Percentage tolerance", positive=True)
+    if lo >= hi or tol >= 100:
+        raise ValueError("Use an increasing displacement band and a tolerance below 100%.")
+    reports, bands = [], []
+    for name, trace in (("Mesh A", coarse), ("Mesh B", fine)):
+        _, history = part6_riks_pressure_trace(trace, reference_pressure)
+        band = _part6_riks_restrict_band(history, lo, hi)
+        displacement, pressure = zip(*band)
+        bands.append((displacement, pressure))
+        minimum, maximum = min(pressure), max(pressure)
+        reports.append([name, pressure[0], pressure[-1], minimum, maximum, 100 * (maximum - minimum) / maximum])
+
+    differences = []
+    for point in set(bands[0][0]) | set(bands[1][0]):
+        p0, p1 = (_part6_band_pressure(point, band) for band in bands)
+        differences.append(100 * abs(p1 - p0) / max(p0, p1))
+    p0, p1 = (row[2] for row in reports)
+    largest = max(differences)
+    return dict(reference_pressure=float(reference_pressure), displacement_start=lo, displacement_end=hi, tolerance_percent=tol,
+                mesh_difference_percent=100 * abs(p1 - p0) / max(p0, p1), max_mesh_difference_percent=largest,
+                within_tolerance=max(largest, *(row[-1] for row in reports)) <= tol), reports
+
+
+def part6_compare_physical_test(model, measured, reference_pressure, displacement_start, displacement_end, tolerance):
+    """Compare simulated and measured pressure at like radial displacement."""
+    lo = number(displacement_start, "Displacement band start", minimum=0)
+    hi = number(displacement_end, "Displacement band end", positive=True)
+    tol = number(tolerance, "Percentage tolerance", positive=True)
+    if lo >= hi or tol >= 100:
+        raise ValueError("Use an increasing displacement band and a tolerance below 100%.")
+    records = csv_rows(measured or "")
+    if not records or tuple(cell.strip().lower() for cell in records[0]) != PART6_TEST_TRACE_COLUMNS:
+        raise ValueError("Use the measured trace header radial_displacement,pressure.")
+    if not 2 <= len(records) - 1 <= 10000 or any(len(row) != 2 for row in records[1:]):
+        raise ValueError("Supply 2 to 10,000 complete pressure and displacement readings in time order.")
+    pairs = [(number(u, "Measured radial displacement"), number(p, "Measured bore pressure", minimum=0))
+             for u, p in records[1:]]
+    _, history = part6_riks_pressure_trace(model, reference_pressure)
+    experimental = list(zip(*_part6_riks_restrict_band([(0, 0, u, p) for u, p in pairs], lo, hi)))
+    calculated = list(zip(*_part6_riks_restrict_band(history, lo, hi)))
+    comparison = []
+    for displacement in sorted(set(experimental[0]) | set(calculated[0])):
+        observed = _part6_band_pressure(displacement, experimental)
+        predicted = _part6_band_pressure(displacement, calculated)
+        comparison.append([displacement, observed, predicted, 100 * (predicted / observed - 1)])
+    difference = max(abs(row[-1]) for row in comparison)
+    return dict(reference_pressure=float(reference_pressure), displacement_start=lo, displacement_end=hi,
+                tolerance_percent=tol, max_absolute_error_percent=difference, within_tolerance=difference <= tol), comparison
+
+
+def part6_compare_limit_load(model, established_limit, reference_pressure, displacement_start, displacement_end, tolerance):
+    """Compare the entire selected branch with an independently established plastic limit."""
+    lo = number(displacement_start, "Displacement band start", minimum=0)
+    hi = number(displacement_end, "Displacement band end", positive=True)
+    limit = number(established_limit, "Independently established plastic limit pressure", positive=True)
+    tol = number(tolerance, "Percentage tolerance", positive=True)
+    if lo >= hi or tol >= 100:
+        raise ValueError("Use an increasing displacement band and a tolerance below 100%.")
+    summary, history = part6_riks_pressure_trace(model, reference_pressure)
+    rows = [[displacement, limit, pressure, 100 * (pressure / limit - 1)]
+            for displacement, pressure in _part6_riks_restrict_band(history, lo, hi)]
+    pressure = [row[2] for row in rows]
+    difference = max(abs(row[-1]) for row in rows)
+    return dict(reference_pressure=summary["reference_pressure"], displacement_start=lo, displacement_end=hi,
+                tolerance_percent=tol, predicted_pressure_min=min(pressure), predicted_pressure_max=max(pressure),
+                max_absolute_error_percent=difference, within_tolerance=difference <= tol), rows
 
 
 def part6_abaqus_pit_mesh(text, diameter, tc, radial_elements):
     """Export a cylindrical brick mesh from a registered, full-circumference two-face depth grid."""
+    return _part6_pit_deck(text, diameter, tc, radial_elements)
+
+
+def part6_abaqus_pit_analysis(text, diameter, tc, radial_elements, modulus, poisson, limit_yield,
+                             reference_pressure, radial_stop, axial_subdivisions=1, angular_subdivisions=1,
+                             symmetry=False, element_type="C3D8"):
+    """Build a pressure-only, closed-end limit-load model for Abaqus/Standard."""
+    modulus = number(modulus, "Elastic modulus", positive=True)
+    poisson = number(poisson, "Poisson ratio")
+    if not -1 < poisson < .5:
+        raise ValueError("Poisson ratio must be greater than -1 and less than 0.5.")
+    limit_yield = number(limit_yield, "Verified limit-load yield stress", positive=True)
+    pressure = number(reference_pressure, "Reference bore pressure", positive=True)
+    stop = number(radial_stop, "Finishing radial displacement", positive=True)
+    if element_type not in ("C3D8", "C3D8I"):
+        raise ValueError("Select either C3D8 or C3D8I brick elements.")
+    return _part6_pit_deck(text, diameter, tc, radial_elements, (modulus, poisson, limit_yield, pressure, stop),
+                          axial_subdivisions, angular_subdivisions, symmetry, element_type)
+
+
+def _part6_pit_deck(text, diameter, tc, radial_elements, analysis=None, axial_subdivisions=1, angular_subdivisions=1,
+                    symmetry=False, element_type="C3D8"):
     radius = number(diameter, "Future-corroded inside diameter", positive=True) / 2
     tc = number(tc, "Future-corroded wall", positive=True)
     radial_elements = number(radial_elements, "Through-wall subdivisions", minimum=2)
@@ -1056,8 +1488,49 @@ def part6_abaqus_pit_mesh(text, diameter, tc, radial_elements):
         raise ValueError("Use full-circumference stations with angular gaps below 90 degrees, including across zero.")
     if len(zs) * na * nr > 250_000:
         raise ValueError("Use at most 250,000 nodes per mesh.")
-    if any(depths[z, angle] != (0, 0) for z in (zs[0], zs[-1]) for angle in angles):
+    uniform = len(set(depths.values())) == 1
+    end_inside, end_outside = depths[zs[-1], angles[0]]
+    if (analysis is None or not uniform) and any(
+            depths[z, angle] != (0, 0) for z in (zs[0], zs[-1]) for angle in angles):
         raise ValueError("Extend the grid to sound wall at both axial ends of the mesh.")
+    if symmetry:
+        center = (zs[0] + zs[-1]) / 2
+        if center not in zs or 0 not in angles or 180 not in angles:
+            raise ValueError("Symmetry requires measured stations at the axial midpoint, 0°, and 180°.")
+        for (z, angle), depth in depths.items():
+            reflected = ((2 * center - z, angle), (z, (-angle) % 360))
+            if any(depths.get(station) != depth for station in reflected):
+                raise ValueError("The full depth grid must mirror exactly around both symmetry planes.")
+        zs = [z for z in zs if z >= center]
+        angles = [angle for angle in angles if angle <= 180]
+        na = len(angles)
+    if analysis is not None:
+        az = number(axial_subdivisions, "Subdivisions per axial interval", minimum=1)
+        ac = number(angular_subdivisions, "Subdivisions per angular interval", minimum=1)
+        if not all(value.is_integer() and value <= 8 for value in (az, ac)):
+            raise ValueError("Use 1 to 8 subdivisions per inspection interval.")
+        az, ac = int(az), int(ac)
+        angular_count = (na - 1) * ac + 1 if symmetry else na * ac
+        if ((len(zs) - 1) * az + 1) * angular_count * nr > 250_000:
+            raise ValueError("Use at most 250,000 nodes per mesh.")
+        refined = {}
+        for i, z in enumerate(zs):
+            next_z = zs[min(i + 1, len(zs) - 1)]
+            for j, angle in enumerate(angles):
+                next_angle = angles[(j + 1) % na]
+                corners = (depths[z, angle], depths[z, next_angle],
+                           depths[next_z, angle], depths[next_z, next_angle])
+                for axial_step in range(az if i < len(zs) - 1 else 1):
+                    u = axial_step / az
+                    for angular_step in range(1 if symmetry and j == na - 1 else ac):
+                        v = angular_step / ac
+                        key = (z + u * (next_z - z), angle + v * gaps[j])
+                        refined[key] = tuple((1-u) * ((1-v)*a + v*b) + u * ((1-v)*c + v*d)
+                                             for a, b, c, d in zip(*corners))
+        depths = refined
+        zs = sorted({z for z, _ in depths})
+        angles = sorted({angle for _, angle in depths})
+        na = len(angles)
     lines = ["*Heading", "WallScope registered two-surface pitting mesh", "** Mesh only. Use consistent length units.",
              "*Part, name=PITTED_CYLINDER", "*Node"]
     for z in zs:
@@ -1068,11 +1541,11 @@ def part6_abaqus_pit_mesh(text, diameter, tc, radial_elements):
             for k in range(nr):
                 r = radius + inside + ligament * k / radial_elements
                 lines.append(f"{len(lines) - 4}, {r * c:.17g}, {r * s:.17g}, {z:.17g}")
-    lines.append("*Element, type=C3D8, elset=WALL")
+    lines.append(f"*Element, type={element_type}, elset=WALL")
     surfaces = {"BORE": ("S6", []), "OUTSIDE": ("S4", []), "END_A": ("S1", []), "END_B": ("S2", [])}
     elements = 0
     for i in range(len(zs) - 1):
-        for j in range(na):
+        for j in range(na - int(symmetry)):
             left = (i * na + j) * nr + 1
             right = (i * na + (j + 1) % na) * nr + 1
             for k in range(radial_elements):
@@ -1093,11 +1566,56 @@ def part6_abaqus_pit_mesh(text, diameter, tc, radial_elements):
         for start in range(0, len(ids), 16):
             lines.append(", ".join(map(str, ids[start:start + 16])))
         lines.extend([f"*Surface, name={name}, type=ELEMENT", f"{name}_ELEMENTS, {side}"])
+    if analysis is not None:
+        lines[2] = "** Pressure-only closed-end cylinder. Consistent units. Annex 2D load basis supplied by analyst."
+        lines.extend(["*Solid Section, elset=WALL, material=LIMIT_MATERIAL", ","])
     lines.extend(["*End Part", "*Assembly, name=ASSEMBLY", "*Instance, name=CYLINDER, part=PITTED_CYLINDER",
-                  "*End Instance", "*End Assembly"])
-    return "\n".join(lines) + "\n", dict(nodes=len(zs) * na * nr, elements=elements,
-                                         overlap_stations=sum(a > 0 and b > 0 for a, b in depths.values()),
-                                         min_ligament=min(tc - a - b for a, b in depths.values()))
+                  "*End Instance"])
+    mesh = dict(nodes=len(zs) * na * nr, elements=elements,
+                overlap_stations=sum(a > 0 and b > 0 for a, b in depths.values()),
+                min_ligament=min(tc - a - b for a, b in depths.values()))
+    if analysis is None:
+        lines.append("*End Assembly")
+    else:
+        modulus, poisson, limit_yield, pressure, stop = analysis
+        monitor_z, monitor_angle = max(
+            ((z, angle) for z in (zs[:-1] if symmetry else zs[1:-1]) for angle in angles),
+            key=lambda station: (sum(depths[station]), -abs(station[0] - (zs[-1] + zs[0]) / 2)))
+        monitor_node = (zs.index(monitor_z) * na + angles.index(monitor_angle) + 1) * nr
+        anchors = [1 + nr * index for index in (0, na // 3, 2 * na // 3)]
+        end_bore = radius + end_inside
+        end_wall = tc - end_inside - end_outside
+        end_pressure = pressure * end_bore**2 / (end_wall * (2 * end_bore + end_wall))
+        axis = "0., 0., 0., 0., 0., 1."
+        lines.extend(["*Nset, nset=AXIAL_SUPPORT, instance=CYLINDER, generate", f"1, {na * nr}, 1"])
+        if symmetry:
+            lines.append("*Nset, nset=TANGENTIAL_ANCHORS, instance=CYLINDER, generate")
+            for start in (*range(1, nr + 1), *range((na - 1) * nr + 1, na * nr + 1)):
+                lines.append(f"{start}, {start + (len(zs) - 1) * na * nr}, {na * nr}")
+            lines.extend(["*Nset, nset=GAUGE_0, instance=CYLINDER", str(((len(zs) - 1) * na + 1) * nr),
+                          "*Nset, nset=GAUGE_180, instance=CYLINDER", str(len(zs) * na * nr),
+                          "*Equation", "2", "GAUGE_0, 1, 1., GAUGE_180, 1, 1."])
+        else:
+            lines.extend(["*Nset, nset=TANGENTIAL_ANCHORS, instance=CYLINDER", ", ".join(map(str, anchors))])
+        lines.extend([
+                      "*Nset, nset=RADIAL_MONITOR, instance=CYLINDER", str(monitor_node),
+        ])
+        # The monitor may lie on a symmetry plane. Its local tangential axis
+        # is collinear with the fixed global y direction there.
+        if not symmetry:
+            lines.extend(["*Transform, nset=TANGENTIAL_ANCHORS, type=C", axis])
+        lines.extend(["*Transform, nset=RADIAL_MONITOR, type=C", axis,
+                      "*End Assembly", "*Material, name=LIMIT_MATERIAL", "*Elastic", f"{modulus:.17g}, {poisson:.17g}",
+                      "*Plastic", f"{limit_yield:.17g}, 0.", "*Boundary", "AXIAL_SUPPORT, 3, 3",
+                      "TANGENTIAL_ANCHORS, 2, 2", "*Step, name=LIMIT_LOAD, nlgeom=NO, inc=250",
+                      "*Static, Riks", f"0.02, 1., 1e-8, 0.05, , RADIAL_MONITOR, 1, {stop:.17g}",
+                      "*Dsload", f"CYLINDER.BORE, P, {pressure:.17g}", f"CYLINDER.END_B, P, {-end_pressure:.17g}",
+                      "*Output, field, frequency=1", "*Node Output", "U, RF", "*Element Output", "S, PEEQ",
+                      "*Output, history, frequency=1", "*Node Output, nset=RADIAL_MONITOR", "U1",
+                      "*End Step"])
+        mesh.update(element_type=element_type, reference_pressure=pressure, end_traction=end_pressure, limit_yield=limit_yield,
+                    radial_stop=stop, radial_monitor_z=monitor_z, radial_monitor_angle=monitor_angle, symmetry=bool(symmetry))
+    return "\n".join(lines) + "\n", mesh
 
 
 def part6_layers_from_couples(text, tc, hoop, axial):
@@ -1179,6 +1697,7 @@ def part6_layered_rsf(text, tc):
 
 PART5_METHOD = "API 579-1/ASME FFS-1 (2021), Part 5, cylindrical shell under internal pressure"
 PART5_PROFILE_COLUMNS = ("position", "thickness")
+PART5_SECTOR_COLUMNS = ("start_deg", "end_deg", "thickness")
 PART5_FOLIAS = (1.0010, -.014195, .29090, -.096420, .020890, -.0030540,
                 2.9570e-4, -1.8462e-5, 7.1553e-7, -1.5631e-8, 1.4656e-10)
 
@@ -1191,14 +1710,19 @@ def _part5_strength(length, loss_fraction, size_scale):
     return parameter, folias, (1.0 - loss_fraction) / (1.0 - loss_fraction / folias)
 
 
-def _part5_profile(text, reference):
-    rows = csv_rows(text)
+def _part5_profile_readings(text):
+    rows = csv_rows(text or "")
     if not rows or tuple(value.strip().lower() for value in rows[0]) != PART5_PROFILE_COLUMNS:
         raise ValueError("Use the profile header position,thickness.")
     if not 3 <= len(rows) - 1 <= 501 or any(len(row) != 2 for row in rows[1:]):
         raise ValueError("Enter 3 to 501 paired position and thickness readings.")
-    positions, thicknesses = zip(*[(number(x, "Station position"), number(t, "Thickness", minimum=0))
-                                   for x, t in rows[1:]])
+    readings = [(number(x, "Station position"), number(t, "Thickness", minimum=0)) for x, t in rows[1:]]
+    positions, thicknesses = zip(*readings)
+    return positions, thicknesses
+
+
+def _part5_profile(text, reference):
+    positions, thicknesses = _part5_profile_readings(text)
     spacing = number(positions[1] - positions[0], "Station spacing", positive=True)
     for left, right in zip(positions, positions[1:]):
         if not math.isclose(right - left, spacing, rel_tol=1e-8):
@@ -1206,6 +1730,178 @@ def _part5_profile(text, reference):
     if min(thicknesses[0], thicknesses[-1]) < reference:
         raise ValueError("Bound the thin area with measured stations at or above the reference thickness.")
     return positions, thicknesses, spacing
+
+
+def part5_section_from_profile(profile, diameter, reference, fca, local_fca, circumferential_efficiency, assessment_rsf,
+                               face="Inside"):
+    """Table 5.4 rectangle over the full, assessor-selected circumferential flaw span."""
+    if face not in ("Inside", "Outside"):
+        raise ValueError("Select an inside or outside flaw surface.")
+    positions, thicknesses = _part5_profile_readings(profile)
+    if any(right <= left for left, right in zip(positions, positions[1:])):
+        raise ValueError("Circumferential stations must increase from one flaw boundary to the other.")
+    width = number(positions[-1] - positions[0], "Circumferential flaw width", positive=True)
+    diameter = number(diameter, "Future-corroded inside diameter", positive=True)
+    reference = number(reference, "Measured reference wall", positive=True)
+    fca = number(fca, "Future allowance away from the flaw", minimum=0)
+    local_fca = number(local_fca, "Future allowance in the flaw", minimum=0)
+    tc = number(reference - fca, "Future reference wall", positive=True)
+    minimum = min(thicknesses)
+    ligament = number(minimum - local_fca, "Future local ligament", positive=True)
+    if ligament >= tc:
+        raise ValueError("The circumferential profile must show local thinning after the allowances.")
+    thickness_ratio = ligament / tc
+    if thickness_ratio < .2 and not math.isclose(thickness_ratio, .2, rel_tol=1e-12):
+        raise ValueError("The remaining thickness ratio is below the Part 5 screening limit of 0.20.")
+    efficiency = number(circumferential_efficiency, "Circumferential joint efficiency", positive=True)
+    rsf = number(assessment_rsf, "Assessed remaining strength factor", positive=True)
+    if max(rsf, efficiency) > 1:
+        raise ValueError("Assessed RSF and circumferential joint efficiency must be at most 1.")
+
+    depth = tc - ligament
+    inner = diameter / 2
+    outer = inner + tc
+    is_inside = face == "Inside"
+    flaw_radius = inner + depth if is_inside else inner + ligament
+    removed_inner, removed_outer = (inner, flaw_radius) if is_inside else (flaw_radius, outer)
+    point_radius = outer if is_inside else flaw_radius
+    theta = width / (2 * flaw_radius)
+    if theta >= math.pi:
+        raise ValueError("The rectangular section requires a local flaw shorter than a full circumference.")
+    scale = math.sqrt(number(diameter * tc, "Diameter times reference wall", positive=True))
+    parameter = number(1.285 * width / scale, "Circumferential flaw parameter", positive=True)
+    if parameter > 9 and not math.isclose(parameter, 9, rel_tol=1e-12):
+        raise ValueError("The circumferential flaw parameter exceeds the equation limit of 9.")
+    parameter_squared = parameter * parameter
+    folias = ((1 + parameter_squared * (.1401 + .002046 * parameter_squared))
+              / (1 + parameter_squared * (.09556 + .0005024 * parameter_squared)))
+
+    # Subtract the annular sector removed at the selected face. Factored radial
+    # differences retain precision for a thin wall or a shallow flaw.
+    sine, cosine = math.sin(theta), math.cos(theta)
+    annulus_area = math.pi * tc * (outer + inner)
+    lost_area = theta * depth * (removed_outer + removed_inner)
+    net_area = number(annulus_area - lost_area, "Net metal area", positive=True)
+    pressure_area = number(math.pi * inner * inner + (lost_area if is_inside else 0), "Bore thrust area", positive=True)
+    radial_sum = removed_outer * removed_outer + removed_inner * removed_inner
+    first_moment = (2 / 3) * sine * depth * (radial_sum + removed_outer * removed_inner)
+    force_arm = first_moment / net_area
+    pressure_arm = force_arm + (first_moment / pressure_area if is_inside else 0)
+    annulus_inertia = annulus_area * (outer * outer + inner * inner) / 4
+    radial_fourth = depth * (removed_outer + removed_inner) * radial_sum / 4
+    ix = annulus_inertia - radial_fourth * (theta + sine * cosine) - net_area * force_arm * force_arm
+    iy = annulus_inertia - radial_fourth * (theta - sine * cosine)
+    # Table 5.4 effective torsion area At + Atf.
+    mean_radius = (inner + outer) / 2
+    torsion_area = number(math.pi * mean_radius * mean_radius + (1 if is_inside else -1) * width * depth / 4,
+                          "Effective torsion area", positive=True)
+    section = dict(net_area=net_area, pressure_area=pressure_area,
+                   ix=number(ix, "Centroidal Ix", positive=True), iy=number(iy, "Centroidal Iy", positive=True),
+                   x_a=0.0, y_a=point_radius + force_arm, x_b=point_radius * sine, y_b=point_radius * cosine + force_arm,
+                   force_arm=force_arm, pressure_arm=pressure_arm, torsion_area=torsion_area, ligament=ligament,
+                   circumferential_efficiency=efficiency, longitudinal_stress_factor=1 + depth / ligament * (1 - 1 / folias),
+                   hoop_per_pressure=number((inner / tc + .6) / rsf, "Hoop stress per unit pressure", positive=True))
+    details = dict(section_method=f"API 579-1/ASME FFS-1 (2021), Table 5.4, {face.lower()}-surface rectangular LTA",
+                   flaw_surface=face, diameter=diameter, reference=reference, fca=fca, local_fca=local_fca, future_wall=tc,
+                   assessment_rsf=rsf, profile_start=positions[0], profile_end=positions[-1],
+                   station_count=len(positions), profile_width=width, minimum_thickness=minimum,
+                   outside_diameter=2 * outer, flaw_diameter=2 * flaw_radius, half_angle_rad=theta,
+                   loss_depth=depth, thickness_ratio=thickness_ratio,
+                   lost_area=lost_area, width_parameter=parameter, circumferential_folias=folias)
+    return section, details
+
+
+def part5_pressure_from_profile(profile, diameter, reference, fca, local_fca, circumferential_efficiency, assessment_rsf,
+                                loads, pressure_cap, material_allowable, allowable_rsf, face="Inside"):
+    """Derive a rectangular flaw section and assess its governing stresses."""
+    section, details = part5_section_from_profile(profile, diameter, reference, fca, local_fca,
+                                                 circumferential_efficiency, assessment_rsf, face)
+    radius = section["y_a"] - section["force_arm"]
+    result, rows = part5_pressure_from_loads(section, loads, pressure_cap, material_allowable, allowable_rsf,
+                                            flaw_arc=(radius, details["half_angle_rad"]))
+    return {**result, **details, **section}, rows
+
+
+def part5_irregular_section(profile, diameter, reference, fca, local_fca, efficiency, assessment_rsf,
+                            face, longitudinal_factor, torsion_area):
+    """Integrate the net section of a stepped circumferential inspection profile."""
+    if face not in ("Inside", "Outside"):
+        raise ValueError("Select an inside or outside flaw surface.")
+    inner = number(diameter, "Future-corroded inside diameter", positive=True) / 2
+    reference = number(reference, "Measured reference wall", positive=True)
+    fca = number(fca, "Future allowance away from the flaw", minimum=0)
+    local_fca = number(local_fca, "Future allowance in the flaw", minimum=0)
+    tc = number(reference - fca, "Future reference wall", positive=True)
+    efficiency = number(efficiency, "Circumferential joint efficiency", positive=True)
+    rsf = number(assessment_rsf, "Assessed remaining strength factor", positive=True)
+    if max(efficiency, rsf) > 1:
+        raise ValueError("Assessed RSF and circumferential joint efficiency must be at most 1.")
+    factor = number(longitudinal_factor, "Verified longitudinal stress factor", positive=True)
+    torsion_area = number(torsion_area, "Verified effective torsion area", positive=True)
+    records = csv_rows(profile or "")
+    if not records or tuple(cell.strip().lower() for cell in records[0]) != PART5_SECTOR_COLUMNS:
+        raise ValueError("Use the irregular profile header start_deg,end_deg,thickness.")
+    if not 1 <= len(records) - 1 <= 500 or any(len(row) != 3 for row in records[1:]):
+        raise ValueError("Enter 1 to 500 angular sectors with measured wall thickness.")
+    sectors = [(number(start, "Start angle"), number(end, "End angle"),
+                min(tc, number(thickness, "Measured thickness", positive=True) - local_fca))
+               for start, end, thickness in records[1:]]
+    first, last = sectors[0][0], sectors[-1][1]
+    if not 0 < last - first < 360 or any(start >= end for start, end, _ in sectors) or any(
+            left[1] != right[0] for left, right in zip(sectors, sectors[1:])):
+        raise ValueError("Use adjacent, increasing sectors spanning less than 360 degrees.")
+    ligament = min(thickness for _, _, thickness in sectors)
+    if ligament >= tc or ligament / tc < .2 - 1e-12:
+        raise ValueError("The profile must show local thinning with at least 20% of the future wall remaining.")
+    midpoint = first + (last - first) / 2
+    outer = inner + tc
+    lost, first_x, first_y, inertia_x, inertia_y, product = ([] for _ in range(6))
+    arcs = []
+    for start, end, wall in sectors:
+        left, right = math.radians(start - midpoint), math.radians(end - midpoint)
+        ri, ro = (outer - wall, outer) if face == "Inside" else (inner, inner + wall)
+        # Both radial boundaries bound a linear bending stress in each sector.
+        arcs.extend(((ri, left, right), (ro, left, right)))
+        a, b = (inner, ri) if face == "Inside" else (ro, outer)
+        width = right - left
+        radial_area = (tc - wall) * (a + b)
+        radial_moment = (tc - wall) * (a*a + a*b + b*b) / 3
+        radial_inertia = radial_area * (a*a + b*b) / 4
+        cosine_integral = (math.sin(2*right) - math.sin(2*left)) / 4
+        lost.append(radial_area * width / 2)
+        first_x.append(radial_moment * (math.cos(left) - math.cos(right)))
+        first_y.append(radial_moment * (math.sin(right) - math.sin(left)))
+        inertia_x.append(radial_inertia * (width / 2 + cosine_integral))
+        inertia_y.append(radial_inertia * (width / 2 - cosine_integral))
+        product.append(radial_inertia * (math.cos(2*left) - math.cos(2*right)) / 4)
+    loss_area = math.fsum(lost)
+    area_wall = math.pi * tc * (outer + inner)
+    net_area = number(area_wall - loss_area, "Net metal area", positive=True)
+    enclosed = math.pi * inner * inner + (loss_area if face == "Inside" else 0)
+    qx, qy = math.fsum(first_x), math.fsum(first_y)
+    arm_x, arm_y = qx / net_area, qy / net_area
+    pressure_arm_x = arm_x + (qx / enclosed if face == "Inside" else 0)
+    pressure_arm_y = arm_y + (qy / enclosed if face == "Inside" else 0)
+    inertia_wall = area_wall * (inner*inner + outer*outer) / 4
+    ix = inertia_wall - math.fsum(inertia_x) - net_area * arm_y**2
+    iy = inertia_wall - math.fsum(inertia_y) - net_area * arm_x**2
+    ixy = -math.fsum(product) - net_area * arm_x * arm_y
+    section = dict(net_area=net_area, pressure_area=enclosed, ix=ix, iy=iy, force_arm=arm_y, pressure_arm=pressure_arm_y,
+                   torsion_area=torsion_area, ligament=ligament, circumferential_efficiency=efficiency,
+                   longitudinal_stress_factor=factor, hoop_per_pressure=(inner / tc + .6) / rsf)
+    details = dict(section_method="API 579-1/ASME FFS-1 (2021), §5.4.3.4(c), stepped section",
+                   flaw_surface=face, diameter=inner * 2, reference=reference, fca=fca, local_fca=local_fca,
+                   future_wall=tc, assessment_rsf=rsf, angular_span=last-first, sector_count=len(sectors),
+                   lost_area=loss_area, ixy=ixy, force_arm_x=arm_x, pressure_arm_x=pressure_arm_x)
+    return section, details, (ixy, arm_x, pressure_arm_x, tuple(arcs))
+
+
+def part5_pressure_from_irregular(profile, diameter, reference, fca, local_fca, efficiency, assessment_rsf, face,
+                                  longitudinal_factor, torsion_area, loads, cap, material_allowable, allowable_rsf):
+    section, details, geometry = part5_irregular_section(profile, diameter, reference, fca, local_fca, efficiency,
+                                                       assessment_rsf, face, longitudinal_factor, torsion_area)
+    result, rows = part5_pressure_from_loads(section, loads, cap, material_allowable, allowable_rsf, irregular=geometry)
+    return {**result, **details, **section}, rows
 
 
 def _part5_weakest_window(positions, thicknesses, spacing, tc, local_fca, size_scale):

@@ -1,0 +1,9 @@
+pressure_bar,gauge5_axial_microstrain,gauge5_hoop_microstrain,gauge10_axial_microstrain,gauge10_hoop_microstrain
+0,0,1,1,1
+27.2,76,451,37,166
+53.7,153,905,73,323
+63.4,181,1076,87,382
+75.7,218,1285,103,453
+87.0,249,1483,118,519
+97.2,279,1663,133,578
+110.9,319,1814,152,657

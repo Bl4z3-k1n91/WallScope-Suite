@@ -1,0 +1,4 @@
+case,quantity,units,measured,predicted,reference,tolerance_percent
+32xx-CF1-U061,CF1 amplitude at 0.61 m/s,A/D,0.60,0.68,Nielsen et al. OMAE2002-28075 Fig. 9 digitized,15
+32xx-CF1-U083,CF1 amplitude at 0.83 m/s,A/D,0.64,0.70,Nielsen et al. OMAE2002-28075 Fig. 9 digitized,15
+32xx-IL1-U083,IL1 amplitude at 0.83 m/s,A/D,0.12,0.42,Nielsen et al. OMAE2002-28075 Fig. 9 digitized,15
