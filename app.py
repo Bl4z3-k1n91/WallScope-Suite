@@ -20,7 +20,7 @@ import dependent as assessment
 import dependent_extensions as extensions
 from engine import (B31G_METHODS, B31G_OUTPUTS, B31G_STATUS, B31G_UNITS, DIRECTIONS, ILI_COLUMNS, ILI_GROUP_OUTPUTS,
                     ILI_SAMPLE, TANK_COURSE_OUTPUTS, TANK_DESIGN_SAMPLE, TANK_DESIGN_SHEET, TANK_LOCATION_OUTPUTS,
-                    TANK_METHOD, TANK_TEMPLATE_SHEET, WORKFLOWS, abaqus_shell_deck, b31g_flaw, b31g_level0_curve, b31g_level1_curve, grid_analysis, ili_batch,
+                    TANK_EDITION_BASIS, TANK_METHOD, TANK_TEMPLATE_SHEET, WORKFLOWS, abaqus_shell_deck, b31g_flaw, b31g_level0_curve, b31g_level1_curve, grid_analysis, ili_batch,
                     number, review, tank_assessment, tank_design, tank_design_from_workbook, tank_governing_summary, tank_survey_equipment_id,
                     tank_workbook)
 from independent import (BULGE_COLUMNS, CREEP_LOADS, CREEP_OUTPUT, CREEP_SCREEN_CURVE, CREEP_SCREEN_OUTPUT, FIRE_CURVE, FIRE_OUTPUT, MAT_CURVE,
@@ -39,7 +39,8 @@ HISTORY = ["Course", "Position", "Earlier year", "Latest year", "Earlier raw (mm
            "Nominal (mm)", "Mean change rate (mm/yr, loss positive)", "Pair status"]
 ZERO_OPTIONS = ["Leave zero interpretation unresolved", "Treat earlier zeros as missing", "Use earlier zeros as numeric readings"]
 DESIGN_SOURCES = ["From workbook", "Entered below"]
-DESIGN_HEADERS = ["Course", "Fill", "Head (m)", "S (MPa)", "E", "CA (mm)", "t calc (mm)", "t_min (mm)", "2.5 mm minimum governs"]
+DESIGN_HEADERS = ["Course", "Fill", "Head (m)", "S (MPa)", "E", "CA (mm)", "t calc (mm)", "t_min (mm)",
+                  "2.5 mm minimum governs", "Workbook t_min (mm)", "Formula difference (mm)"]
 LOCATION_HEADERS = ["Course", "Position", "Latest (mm)", "t_min (mm)", "Loss rate (mm/yr)", "RCA (mm)",
                     "Years to t_min", "Visual interval scenario (yr)", "UT interval scenario (yr)", "Basis"]
 B31G_HEADERS = ["Method", "d/t", "L", "z", "Folias M", "Flow stress", "Failure stress", "Failure pressure",
@@ -145,7 +146,7 @@ def grid_run(path, pasted, unit, nominal, axial, circum, profile_direction, inde
 
 
 def tank_run(path, zeros, design_source, equipment_id, diameter, gravity, level, courses, survey_override,
-             basis_confirmed=False):
+             basis_confirmed=False, confirmation=""):
     try:
         history, matrix, summary = tank_workbook(path, zeros)
         if design_source in (DESIGN_SOURCES[0], f"From workbook ({TANK_DESIGN_SHEET} sheet)"):
@@ -158,7 +159,7 @@ def tank_run(path, zeros, design_source, equipment_id, diameter, gravity, level,
         id_source = "workbook"
         if not survey_id and (survey_override or "").strip():
             survey_id, id_source = " ".join(survey_override.split()), "entered"
-        course_rows, locations, gate = tank_assessment(history, design, survey_id)
+        course_rows, locations, gate = tank_assessment(history, design, survey_id, confirmation)
         paired = sum(row[-1] == "Paired" for row in history)
         pending = sum(row[-1] == "Earlier zero requires review" for row in history)
         status = f"**{history[0][2]} → {history[0][3]}** · {paired} paired locations"
@@ -169,21 +170,34 @@ def tank_run(path, zeros, design_source, equipment_id, diameter, gravity, level,
             "Entered level" if design_basis in ("Entered design", TANK_TEMPLATE_SHEET) else "Design record")
         status += (f"  \n**{gate}** Survey ID from {id_source}: '{survey_id or '-'}'."
                    f"  \nMaximum liquid level {design['liquid_level_mm']:,.0f} mm ({level_basis.lower()}). "
-                   f"Method: {TANK_METHOD}.")
-        design_export = [[design["equipment_id"], TANK_METHOD, design["diameter_m"], design["specific_gravity"],
-                          design["liquid_level_mm"], level_basis, *row, design_basis, saved]
-                         for row, saved in zip(course_rows, design.get("saved_limits", (None,) * 3), strict=True)]
-        design_file = csv_file("tank-design-thickness", ["equipment_id", "method", "diameter_m", "specific_gravity",
-                               "max_liquid_level_mm", "liquid_level_basis", *TANK_COURSE_OUTPUTS, "design_source",
-                               "saved_workbook_with_allowance_mm"], design_export)
+                   f"Method: {TANK_METHOD}. Edition basis: {TANK_EDITION_BASIS}.")
+        for warning in design.get("warnings", ()):
+            status += f"  \n⚠ {warning}"
+        reference = design.get("reference_t_min", {})
+        differences = [(reference.get(row[0]), None if row[0] not in reference else row[11] - reference[row[0]])
+                       for row in course_rows]
+        warnings = " | ".join(design.get("warnings", ()))
+        design_export = [[design["equipment_id"], TANK_METHOD, TANK_EDITION_BASIS, design["diameter_m"],
+                          design["specific_gravity"], design["liquid_level_mm"], level_basis, *row, design_basis, saved,
+                          workbook, difference, warnings]
+                         for row, saved, (workbook, difference)
+                         in zip(course_rows, design.get("saved_limits", (None,) * len(course_rows)), differences, strict=True)]
+        design_file = csv_file("tank-design-thickness", ["equipment_id", "method", "edition_basis", "diameter_m",
+                               "specific_gravity", "max_liquid_level_mm", "liquid_level_basis", *TANK_COURSE_OUTPUTS,
+                               "design_source", "saved_workbook_with_allowance_mm", "workbook_t_min_mm",
+                               "formula_difference_mm", "design_warnings"], design_export)
         location_file = None
         if locations is not None:
             location_file = csv_file("tank-location-assessment",
-                                     ["equipment_id", "earlier_year", "latest_year", *TANK_LOCATION_OUTPUTS],
-                                     [[design["equipment_id"], history[0][2], history[0][3], *row] for row in locations])
-        design_view = [[r[0], r[4], r[3], r[7], r[9], r[10], r[11], r[12], "Yes" if r[13] else "No"] for r in course_rows]
+                                     ["equipment_id", "survey_equipment_id", "equipment_gate", "method", "edition_basis",
+                                      "earlier_year", "latest_year", *TANK_LOCATION_OUTPUTS],
+                                     [[design["equipment_id"], survey_id, gate, TANK_METHOD, TANK_EDITION_BASIS,
+                                       history[0][2], history[0][3], *row] for row in locations])
+        design_view = [[r[0], r[4], r[3], r[7], r[9], r[10], r[11], r[12], "Yes" if r[13] else "No", *d]
+                       for r, d in zip(course_rows, differences)]
         governing = tank_governing_summary(history, locations, gate, basis_confirmed)
-        governing.update(method=TANK_METHOD, survey_equipment_id=survey_id, design_equipment_id=design["equipment_id"],
+        governing.update(method=TANK_METHOD, edition_basis=TANK_EDITION_BASIS, design_warnings=warnings or None,
+                         survey_equipment_id=survey_id, design_equipment_id=design["equipment_id"],
                          design_source=design_basis, max_liquid_level_mm=design["liquid_level_mm"],
                          liquid_level_basis=level_basis, earlier_zero_policy=zeros,
                          interval_basis="Years between inspections of the same type. Survey year dates the thickness readings.",
@@ -1582,7 +1596,7 @@ def build():
             with gr.Tab("Tank shell", id="tank"):
                 with gr.Row():
                     with gr.Column(scale=1):
-                        gr.Markdown("### Compare tank shell inspections\n\nImport the **Template API 650 - 653 Tank Shell Evaluation** workbook. The importer reads the two compass surveys from the Remaining Life sheet. A shareable example is in `fixtures/synthetic-matched-tank.xlsx`.")
+                        gr.Markdown("### Compare tank shell inspections\n\nImport the **Template API 650 - 653 Tank Shell Evaluation** workbook. The importer reads the two compass surveys from the Remaining Life sheet. Shareable examples are in `fixtures/`.")
                         book = gr.File(label="Tank shell workbook", file_types=[".xlsx"], type="filepath")
                         zero = gr.Radio(ZERO_OPTIONS, value=ZERO_OPTIONS[0], label="How should earlier zero readings be handled?")
                         with gr.Accordion("Design record (API 653 whole-course t_min, product load)", open=True):
@@ -1594,6 +1608,8 @@ def build():
                             level = gr.Number(value=None, label="Maximum liquid level (mm, blank = top of shell)")
                             courses = gr.Textbox(label="Courses, bottom first", lines=4, value=TANK_DESIGN_SAMPLE)
                             survey_override = gr.Textbox(label="Survey equipment ID (used only if the workbook has none)")
+                            confirmation = gr.Textbox(label="Same-equipment confirmation (evidence reference)", lines=2,
+                                                      placeholder="Only if asset records show the design and survey are the same equipment, e.g. register entry, drawing or work order")
                             basis_confirmed = gr.Checkbox(label="Design, fill level, survey coverage and paired corrosion rates verified for all courses")
                         run = gr.Button("Compare surveys", variant="primary")
                         summary_file = gr.File(label="Download course summary", interactive=False)
@@ -1615,7 +1631,8 @@ def build():
                                 location_table = gr.Dataframe(headers=LOCATION_HEADERS, interactive=False)
                             with gr.Tab("Governing assessment"):
                                 governing_table = gr.Dataframe(headers=["Field", "Value"], interactive=False)
-                run.click(tank_run, [book, zero, source, equipment, diameter, gravity, level, courses, survey_override, basis_confirmed],
+                run.click(tank_run, [book, zero, source, equipment, diameter, gravity, level, courses, survey_override,
+                                     basis_confirmed, confirmation],
                           [status, plot, summary, history, design_table, location_table,
                            summary_file, history_file, design_file, location_file, governing_table, governing_file])
             with gr.Tab("Corrosion · ASME B31G", id="b31g"):

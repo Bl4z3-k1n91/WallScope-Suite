@@ -1,7 +1,8 @@
-"""Write synthetic-matched-tank.xlsx: a shareable tank workbook with known expected outputs.
+"""Write two shareable synthetic tank workbooks with known expected outputs. All values are invented.
 
-The Remaining Life sheet follows the survey layout WallScope imports from the API 650-653 template.
-The WallScope Design sheet holds the matching design record. All values are invented.
+synthetic-matched-tank.xlsx   Remaining Life survey plus a WallScope Design sheet (liquid level 5,000 mm).
+synthetic-template-tank.xlsx  Remaining Life survey plus a design sheet in the API 650-653 template layout
+                              ("API 653 - tmin 4.3.3.1 (a)"), with no liquid level, so fill to the top is assumed.
 Run: python fixtures/make_synthetic_tank.py
 """
 
@@ -26,10 +27,21 @@ DESIGN = [("equipment_id", EQUIPMENT), ("diameter_m", 20.0), ("specific_gravity"
           (1, 2500, 250, 400, 0.85, 1.5), (2, 2500, 250, 400, 0.85, 1.5), (3, 2500, 250, 400, 0.85, 1.5)]
 
 
-def survey_cells():
-    cells = {"A1": "Remaining Life (synthetic example)", "A2": "Equipment ID", "B2": EQUIPMENT,
+TEMPLATE_NUMBER, TEMPLATE_NAME = "ST-02", "Synthetic Template Tank"
+PSI_PER_MPA = 145.0377
+# Hand-worked t_min for D = 20 m, G = 1, three 2,500 mm courses filled to 7,500 mm, Y 250, T 400, E 0.85 (verify.py).
+TEMPLATE_T_MIN = (4.837515, 3.157823, 1.343470)
+
+
+def survey_cells(template=False):
+    cells = {"A1": "Remaining Life (synthetic example)"}
+    if template:
+        cells.update({"A4": "Equipment Number: ", "C4": TEMPLATE_NUMBER, "F4": "Equipment: ", "G4": TEMPLATE_NAME})
+    else:
+        cells.update({"A2": "Equipment ID", "B2": EQUIPMENT})
+    cells.update({
              "A9": "Earlier inspection year", "B9": PRIOR, "A10": "Latest inspection year", "B10": LATEST,
-             "A13": "Course", "B13": "Saved minimum (mm)", "E13": "Nominal (mm)"}
+             "A13": "Course", "B13": "Saved minimum (mm)", "E13": "Nominal (mm)"})
     for course in range(3):
         cells[f"A{14 + course}"] = course + 1
         cells[f"B{14 + course}"] = min(v for v in LATEST_READINGS[course] if v is not None)
@@ -43,6 +55,26 @@ def survey_cells():
                 reading = readings[course][index]
                 if reading is not None:
                     cells[f"{value}{start + index}"] = reading
+    return cells
+
+
+def template_design_cells():
+    """Values only, in the cells WallScope reads from the template's design sheet."""
+    cells = {"A4": "Equipment Number: ", "C4": TEMPLATE_NUMBER, "F4": "Equipment: ", "H4": TEMPLATE_NAME,
+             "A7": "Design", "G8": "Yield (MPa)", "I8": "Tensile (MPa)",
+             "F9": "Course 1:", "G9": 250.0, "I9": 400.0, "F10": "Course 2, 3 & 4:", "G10": 250.0, "I10": 400.0,
+             "A10": "Corrosion Allowance (in) & (mm):", "D10": 1.5 / 25.4, "E10": 1.5,
+             "A11": "Nominal Diameter (ft) & (mm):", "E11": 20000.0,
+             "A12": "Height (ft) & (mm):", "E12": 7500.0, "A13": "Specific Gravity:", "D13": 1.0,
+             "A14": "Shell Course Height:", "B14": "(mm)", "C14": "(ft)",
+             "A15": "Course 1:", "B15": 2500.0, "A16": "Course 2:", "B16": 2500.0, "A17": "Course 3: ", "B17": 2500.0,
+             "A18": "Course 4:", "B18": 0.0,
+             "A49": "Strake Number: 1", "D49": "Strake Number: 2", "A62": "Strake Number: 3", "D62": "Course number: 4"}
+    for (y, t, e, tmin, saved), course in zip((("B54", "B55", "B56", "B58", "B79"), ("E54", "E55", "E56", "E58", "B81"),
+                                               ("B67", "B68", "B69", "B71", "B83")), range(3)):
+        # Like the template, t_min is the unfloored formula value and the saved limit adds the corrosion allowance.
+        cells.update({y: 250 * PSI_PER_MPA, t: 400 * PSI_PER_MPA, e: 0.85, tmin: TEMPLATE_T_MIN[course],
+                      saved: TEMPLATE_T_MIN[course] + 1.5})
     return cells
 
 
@@ -77,8 +109,7 @@ def sheet_xml(cells):
             f'<sheetData>{"".join(body)}</sheetData></worksheet>')
 
 
-def write(path):
-    sheets = [("Remaining Life", survey_cells()), ("WallScope Design", design_cells())]
+def write(path, sheets):
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     with ZipFile(path, "w", ZIP_DEFLATED) as archive:
@@ -119,6 +150,8 @@ def write(path):
 
 
 if __name__ == "__main__":
-    target = Path(__file__).with_name("synthetic-matched-tank.xlsx")
-    write(target)
-    print(target)
+    here = Path(__file__).parent
+    write(here / "synthetic-matched-tank.xlsx", [("Remaining Life", survey_cells()), ("WallScope Design", design_cells())])
+    write(here / "synthetic-template-tank.xlsx",
+          [("Remaining Life", survey_cells(template=True)), ("API 653 - tmin 4.3.3.1 (a)", template_design_cells())])
+    print("Wrote synthetic-matched-tank.xlsx and synthetic-template-tank.xlsx")

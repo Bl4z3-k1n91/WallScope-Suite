@@ -358,7 +358,13 @@ def tank_workbook(path, zero_policy):
 #   RCA/(2N) when a positive rate is established, otherwise the 5-year unknown-rate maximum.
 
 TANK_METHOD = "API 653 whole-course t_min, product load (SI form)"
+TANK_EDITION_BASIS = ("Partly confirmed. Current edition: API 653 5th Ed. (Nov 2014) with Addenda 1-4 and Errata 1-2. "
+                      "The 4.3.3.1(a) equation, Table 4.1 product factors, 0.1 in minimum, 200 ft limit and the 6.3.2.1 "
+                      "and 6.3.3.2 intervals match the 2003 text; the 5th Ed. SI table and 550 MPa cap are unverified. "
+                      "See STANDARDS.md")
+PSI_PER_MPA = 145.0377
 TANK_FLOOR_MM = 2.5
+TANK_MAX_COURSES = 20
 TANK_COURSE_COLUMNS = ("course", "height_mm", "yield_mpa", "tensile_mpa", "joint_efficiency", "corrosion_allowance_mm")
 TANK_DESIGN_SHEET = "WallScope Design"
 TANK_TEMPLATE_SHEET = "API 653 - tmin 4.3.3.1 (a)"
@@ -376,12 +382,15 @@ def equipment_key(value):
 
 
 def tank_design(equipment_id, diameter_m, specific_gravity, liquid_level_mm, course_text):
-    """Validate a three-course welded-shell design record. A blank liquid level assumes fill to the top."""
+    """Validate a welded-shell design record of 1 to TANK_MAX_COURSES courses, numbered from the bottom.
+
+    A blank liquid level assumes fill to the top of the modeled shell.
+    """
     rows = csv_rows(course_text)
     if not rows or tuple(field.strip().lower() for field in rows[0]) != TANK_COURSE_COLUMNS:
         raise ValueError("Use this course header: " + ",".join(TANK_COURSE_COLUMNS))
-    if len(rows) != 4:
-        raise ValueError("Enter exactly three shell courses, numbered 1 to 3 from the bottom.")
+    if not 2 <= len(rows) <= TANK_MAX_COURSES + 1:
+        raise ValueError(f"Enter 1 to {TANK_MAX_COURSES} shell courses, numbered from 1 at the bottom.")
     courses = []
     for index, record in enumerate(rows[1:], 1):
         if len(record) != len(TANK_COURSE_COLUMNS):
@@ -467,7 +476,30 @@ def _tank_template_design(cells, level):
         raise ValueError("Maximum liquid level exceeds the original template's tank height.")
     design["source"] = TANK_TEMPLATE_SHEET
     design["saved_limits"] = tuple(cells.get((row, "B")) for row in (79, 81, 83))
+    design["reference_t_min"] = {course: cells.get((row, column)) for course, (row, column)
+                                 in zip((1, 2, 3), ((58, "B"), (58, "E"), (71, "B"))) if isinstance(cells.get((row, column)), float)}
+    design["warnings"] = _tank_template_warnings(cells, design)
     return design
+
+
+def _tank_template_warnings(cells, design):
+    """Flag template values that disagree with each other. WallScope uses the design table in each case."""
+    warnings = []
+    total, height = design["shell_height_mm"], cells.get((12, "E"))
+    if isinstance(height, float) and abs(height - total) > 0.5:
+        warnings.append(f"Tank height E12 is {height:,.0f} mm but the course heights sum to {total:,.0f} mm. "
+                        + (f"The maximum liquid level is assumed at {total:,.0f} mm, as in the template. Verify it."
+                           if design["liquid_level_assumed"] else "Confirm the entered liquid level against both."))
+    blocks = ((1, ((54, "B"), (55, "B"))), (2, ((54, "E"), (55, "E"))), (3, ((67, "B"), (68, "B"))))
+    for course, addresses in blocks:
+        item = design["courses"][course - 1]
+        for label, address, design_mpa in zip(("yield", "tensile"), addresses, (item["yield_mpa"], item["tensile_mpa"])):
+            used = cells.get(address)
+            if isinstance(used, float) and abs(used / PSI_PER_MPA - design_mpa) > 0.01 * design_mpa:
+                warnings.append(f"Course {course}: the template's calculation uses {label} {used:,.0f} lbf/in² "
+                                f"({used / PSI_PER_MPA:.0f} MPa) but its design table gives {design_mpa:g} MPa. "
+                                "WallScope uses the design table.")
+    return warnings
 
 
 def tank_survey_equipment_id(path):
@@ -523,20 +555,33 @@ def tank_thickness(design):
     return rows
 
 
-def tank_assessment(history, design, survey_equipment_id):
-    """Combine the survey history with the design t_min. Returns (course_rows, location_rows or None, gate)."""
+def tank_assessment(history, design, survey_equipment_id, confirmation=""):
+    """Combine the survey history with the design t_min. Returns (course_rows, location_rows or None, gate).
+
+    Combined results are withheld when identifiers are missing or differ, unless a reviewer records the evidence
+    that design and survey describe the same equipment in `confirmation`.
+    """
     course_rows = tank_thickness(design)
     design_id, survey_id = design["equipment_id"], " ".join(str(survey_equipment_id or "").split())
+    confirmation = " ".join(str(confirmation or "").split())
+    problem = None
     if not design_id or not survey_id:
-        gate = "Withheld: equipment identifier missing for the " + \
-               " and ".join(name for name, value in (("design", design_id), ("survey", survey_id)) if not value) + "."
-        return course_rows, None, gate
-    if equipment_key(design_id) != equipment_key(survey_id):
-        return course_rows, None, f"Withheld: design record '{design_id}' and survey '{survey_id}' identify different equipment."
+        problem = "equipment identifier missing for the " + \
+            " and ".join(name for name, value in (("design", design_id), ("survey", survey_id)) if not value)
+    elif equipment_key(design_id) != equipment_key(survey_id):
+        problem = f"design record '{design_id}' and survey '{survey_id}' identify different equipment"
+    if problem and not confirmation:
+        return course_rows, None, f"Withheld: {problem}."
+    gate = (f"Combined on recorded confirmation ({problem}): {confirmation}" if problem
+            else f"Combined: design and survey both identify '{design_id}'.")
     t_min = {row[0]: row[12] for row in course_rows}
+    uncovered = sorted({row[0] for row in history if row[4] is not None or row[5] is not None} - t_min.keys())
+    if uncovered:
+        raise ValueError(f"The design record has {len(course_rows)} courses but the survey has readings on course "
+                         f"{', '.join(map(str, uncovered))}. Enter every surveyed course.")
     locations = []
     for course, position, _, _, _, latest, _, rate, status in history:
-        threshold = t_min[course]
+        threshold = t_min.get(course)    # None only for an unmodeled course with no readings
         rca = years = visual = ut = None
         if latest is None:
             basis = "No latest reading"
@@ -554,7 +599,7 @@ def tank_assessment(history, design, survey_equipment_id):
                 basis = ("No paired rate (" + status.lower() + ")" if rate is None else "Nonpositive measured rate") + \
                         ": unknown-rate scenario"
         locations.append([course, position, latest, threshold, rate, rca, years, visual, ut, basis])
-    return course_rows, locations, f"Combined: design and survey both identify '{design_id}'."
+    return course_rows, locations, gate
 
 
 def tank_external_intervals(years):
@@ -593,7 +638,8 @@ def tank_governing_summary(history, locations, identity_status, basis_confirmed=
 # ---------------------------------------------------------------------------
 # Corrosion: ASME B31G original and modified (0.85dL) methods
 # ---------------------------------------------------------------------------
-# Not benchmarked against a B31G edition held by this project. Formulas follow the published methods:
+# Level 1 is checked against ASME B31G-2023 Appendix A Examples 1-3 and selected Kiefner burst tests
+# (fixtures/b31g/README.md). Formulas follow the published methods:
 #   z = L^2 / (D t)
 #   Original:  S_flow = 1.1 SMYS. z <= 20: M = sqrt(1 + 0.8 z), S_F = S_flow (1 - 2/3 d/t) / (1 - 2/3 (d/t) / M)
 #              z > 20: S_F = S_flow (1 - d/t)
@@ -881,6 +927,11 @@ def _plane_stress(hoop, axial, shear):
     return hoop - axial / 2, math.sqrt(3) * axial / 2, math.sqrt(3) * shear
 
 
+# API 579-1/ASME FFS-1 (2021), Parts 5 and 6 nomenclature and Equations 5.35 and 6.30.
+# Hf is 1.0 for sustained load and 1.5 for sustained plus thermal load.
+HF_PRIMARY, HF_PRIMARY_PLUS_SECONDARY = 1.0, 1.5
+
+
 def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns, thermal_factor):
     stress_limit = number(material_allowable, "Material allowable stress", positive=True)
     allowable_rsf = number(allowable_rsf, "Allowable RSF", positive=True)
@@ -902,7 +953,7 @@ def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns
         if most_compressive < 0 and compression is None:
             raise ValueError(f"Row {line}: supply the independently established compressive limit.")
         equivalent = [math.hypot(*_plane_stress(hoop, axial, shear)) for axial in longitudinal]
-        limit = (1 if kind == "weight" else thermal_factor) * stress_limit / allowable_rsf
+        limit = (HF_PRIMARY if kind == "weight" else thermal_factor) * stress_limit / allowable_rsf
         passes_compression = most_compressive >= 0 or abs(most_compressive) <= min(stress_limit, compression)
         passes = max(equivalent) <= limit and passes_compression
         results.append([label, kind, hoop, *longitudinal, shear, compression, *equivalent, limit,
@@ -912,12 +963,12 @@ def _supplemental_stress_checks(text, material_allowable, allowable_rsf, columns
 
 def part5_combined_stress_check(text, material_allowable, allowable_rsf):
     """Check supplied Point A and B stresses under §5.4.3.4."""
-    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, 1.5)
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART5_LOAD_COLUMNS, HF_PRIMARY_PLUS_SECONDARY)
 
 
 def part6_longitudinal_check(text, material_allowable, allowable_rsf):
     """Check supplied equivalent-section stresses under §6.4.3.5."""
-    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART6_LOAD_COLUMNS, 1.67)
+    return _supplemental_stress_checks(text, material_allowable, allowable_rsf, PART6_LOAD_COLUMNS, HF_PRIMARY_PLUS_SECONDARY)
 
 
 PART5_SECTION_FIELDS = (
@@ -1092,7 +1143,7 @@ def _part5_affine_pressure(section, actions, start, end, a, rsfa, flaw_arc, irre
     for case, kind, (force, mx, my, torsion, shear), compression, slopes in actions:
         df, dmx, dmy, dt, dv = (span * value for value in (slopes or [0] * 5))
         tau, tau_slope = torsion / torque_area + shear / area, dt / torque_area + dv / area
-        limit = (1 if kind == "weight" else 1.5) * a / rsfa
+        limit = (HF_PRIMARY if kind == "weight" else HF_PRIMARY_PLUS_SECONDARY) * a / rsfa
         membrane = stress_factor * (force + initial_thrust) / area
         membrane_slope = stress_factor * (df + thrust_slope) / area
         bend_x, bend_y = bending(force, mx, my, initial_thrust)
@@ -1905,7 +1956,12 @@ def part5_pressure_from_irregular(profile, diameter, reference, fca, local_fca, 
 
 
 def _part5_weakest_window(positions, thicknesses, spacing, tc, local_fca, size_scale):
-    """Evaluate centered subsections with linear interpolation at half-stations, clipped to the CTP."""
+    """Return the minimum-RSF subsection of the CTP.
+
+    Thicknesses are linearly interpolated at half-stations. Every subsection between two half-station
+    endpoints is evaluated, including subsections that are not centered on a reading. The minimum over all
+    of them is a lower bound on the RSF from any coarser subdivision of the same profile.
+    """
     depths = [tc - (t - local_fca) for t in thicknesses]
     half_depths = [depths[0]]
     for left, right in zip(depths, depths[1:]):
@@ -1923,21 +1979,24 @@ def _part5_weakest_window(positions, thicknesses, spacing, tc, local_fca, size_s
         areas.append(areas[-1] + area)
     best = None
     last = len(areas) - 1
-    for station in sorted(range(len(positions)), key=thicknesses.__getitem__):
-        center = station * 2
-        if depths[station] <= 0:
-            break
-        for step in range(1, max(center, last - center) + 1):
-            left, right = max(0, center - step), min(last, center + step)
-            length = (right - left) * half_spacing
+    if max(depths) <= 0:
+        return best
+    for left in range(last):
+        for right in range(left + 1, last + 1):
             area = areas[right] - areas[left]
+            if area <= 0:
+                continue
+            length = (right - left) * half_spacing
             original_area = length * tc
             parameter, folias, rsf = _part5_strength(length, area / original_area, size_scale)
             if best is None or rsf < best["rsf"]:
                 best = dict(rsf=rsf, start=positions[0] + left * half_spacing,
-                            end=positions[0] + right * half_spacing, center=positions[station],
+                            end=positions[0] + right * half_spacing, left=left, right=right,
                             length=length, loss_area=area, original_area=original_area,
                             parameter=parameter, folias=folias)
+    # Report the thinnest reading inside the governing subsection.
+    stations = range((best.pop("left") + 1) // 2, best.pop("right") // 2 + 1)
+    best["center"] = positions[min(stations, key=thicknesses.__getitem__)]
     return best
 
 

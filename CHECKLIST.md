@@ -4,6 +4,17 @@
 
 A checked item records the specific capability or check described. Engineering validation has its own checkbox. The [engine roadmap](README.md#assessment-engine-roadmap) describes the scope of all 13 engine families.
 
+## 0. Fix before relying on current results
+
+An engineering review on 2026-11-29 checked the formulas against independent implementations. Tank t_min (US-unit form), the API 653 Table 4.1 stress factors and interval rules, B31G Original and Modified across all three z regimes, the Part 5 Level 1 Folias polynomial and screening limits, the Part 6 Q factor, Rwt and section properties, and the von Mises plane-stress check all matched.
+
+- [x] **Part 5 Level 2 subsection search (fixed 2026-11-29).** `_part5_weakest_window()` evaluated only subsections centered on a reading and widened equally on both sides, which overstated the RSF (0.7204 instead of 0.6866 on one profile). It now evaluates every subsection between half-station endpoints, so its minimum is a lower bound on any coarser subdivision. It matches an independent exhaustive search on 1,000 random profiles, PTB-14 Example 5.4 is unchanged, and the failing profile is in `verify.py`. A 501-station profile takes about 1.5 s. Still confirm the subsection definition against API 579-1 §5.4.3.2.
+- [x] **Parts 5 and 6 thermal load factor.** API 579-1/ASME FFS-1 (2021) uses Hf = 1.0 for weight and 1.5 for weight plus thermal in Equations 5.35 and 6.30. Tests check both sides of the Part 6 thermal limit and the Part 5 worked case. [API 579-1/ASME FFS-1 (2021)](https://www.asme.org/codes-standards/find-codes-standards/fitness-for-service)
+- [ ] **Source the straight-pipe wide-flaw limit.** The Part 5 piping route withholds results when the longitudinal MAWP exceeds 0.385·S·E. No public source was found (2026-11-29). B31.3 and API 579 Annex 2C need licensed copies. Kept as is because it only withholds results.
+- [ ] **Benchmark the wide-flaw routes independently.** The vessel and piping circumferential checks in `verify.py` recompute the engine's own equations. Add a published worked case for each.
+- [x] **Local copy merged (2026-11-29).** This repository now carries `abaqus-benchmark/`, `reviews/`, `STANDARDS.md`, the template-layout fixture, template-consistency warnings, the workbook's own t_min beside WallScope's, the recorded same-equipment confirmation, and the Table 4.1 stress-factor and supplied-workbook checks. Treat this repository as the working copy.
+- [x] **UI checks on a supported interpreter.** `verify.py --ui` passed on Python 3.13.17 with Gradio 5.49.1 in the project `.venv` (2026-11-29).
+
 ## 1. Finish the tank-shell milestone
 
 ### Implemented and checked
@@ -21,10 +32,17 @@ A checked item records the specific capability or check described. Engineering v
 - [x] Select the governing measured location from paired rates and margins. Verify incomplete coverage, a below-threshold location, and a case where the thinnest reading and highest loss rate are at different locations.
 - [x] Export the governing location, interval type, survey year, assumptions, and the reason for any withheld result. Record which load cases require separate evaluation.
 
+- [x] **Template consistency:** Flag a tank height that differs from the course heights and calculation-block strengths that differ from the design table. Export the template's own formula t_min beside WallScope's. Tested with [fixtures/synthetic-template-tank.xlsx](fixtures/synthetic-template-tank.xlsx) and the supplied workbook. Findings are recorded in [reviews/supplied-workbook-4241TK1070.md](reviews/supplied-workbook-4241TK1070.md).
+- [x] **Equipment gate with recorded confirmation:** A reviewer can combine records whose identifiers differ by entering the evidence reference. The gate text, both IDs, and the evidence are exported with each location row.
+- [x] **Stress factors:** The product-load factors reproduce API 653 Table 4.1 rows within the table's 100 lbf/in² rounding. Three rows are kept in `verify.py`. At T = 80,000 lbf/in² the 550 MPa tensile cap puts S about 0.3% under the table, and that case is recorded in the test.
+
 ### Still open
 
 - [x] **Supplied workbook:** Confirm that the Thickener No. 1 and Thickener No. 2 mismatch is a labeling error. The unchanged source file still exercises the identity gate in the regression.
 - [ ] **Supplied workbook:** Record the correct tag in the working copy and verify the maximum operating liquid level against the tank record. The template assumes 7,657 mm from the sum of the modeled course heights.
+- [x] Tank status text, design and location CSVs, and the governing summary carry an `edition_basis` field (`TANK_EDITION_BASIS`, currently *Partly confirmed*), checked in `verify.py --ui`.
+- [ ] **Edition basis (partly done 2026-11-29):** The current edition is API 653 5th Ed. with Addenda 1–4 and Errata 1–2. The [2003 text published by Public.Resource.Org](https://law.resource.org/pub/us/cfr/ibr/002/api.653.2003.pdf) matches the engine's 4.3.3.1(a) equation and H definition, the Table 4.1 product factors, the 80,000 lbf/in² cap, the 0.1 in minimum, the 200 ft limit, and the 6.3.2.1 and 6.3.3.2 intervals, and `TANK_EDITION_BASIS` now reads *Partly confirmed*. Still open with a licensed 5th-edition copy: the SI equation and SI Table 4.1, the 550 MPa cap, the 2.5 mm minimum, and any changes in Addenda 1–4. Then replace *Partly confirmed*.
+- [x] **Course count:** Design records take 1 to 20 courses (`TANK_MAX_COURSES`). The three-course survey combines with a taller design, and a design missing a surveyed course is rejected. Checked with a hand-worked five-course case in `verify.py`. The original template importer stays three-course because that is its layout.
 
 ## 2. Build the next independent methods
 
@@ -69,6 +87,8 @@ A checked item records the specific capability or check described. Engineering v
 - [x] **Creep:** Implement a Level 1 short-excursion cylinder screen and the Level 2 Larson–Miller rupture and cumulative damage calculations using a qualified material fit. Export an isothermal time-hardening Fortran routine. Run the equivalent built-in law on a constant-stress Abaqus coupon and verify all 29 nonzero frames against the closed-form strain. [Validation results](README.md#validation-results-for-supported-routes)
 - [ ] **Creep solver integration:** Compile and run the exported `CREEP` subroutine on Abaqus/Standard with user-subroutine support. The installed Learning Edition rejects the `user=` option.
 - [x] **Fire damage:** Check a qualified hardness–strength curve, calculate Part 11 allowable stress and pressure-only shell capacity, and apply fire-adjusted strength ratios to verified nozzle area contributions. Check PTB-14 results and the printed pressure discrepancy.
+- [x] **Abaqus round-cylinder benchmark (coarse):** A 756-node deck from `abaqus_shell_deck()` (R 500 mm, t 10 mm, 2,000 mm high, 1 MPa) ran in Abaqus Learning Edition 2026 on 2026-11-29: radial growth 0.12457 mm (expected 0.125, −0.35%), maximum principal and Mises stress 49.83 MPa (expected 50, −0.34%). See [abaqus-benchmark](abaqus-benchmark/README.md).
+- [x] **Ovalized-cylinder benchmark:** A 972-node deck from `abaqus_shell_deck()` (R 500 + 5 cos 2θ mm, t 25 mm, 24 m, 0.1 MPa) ran in Abaqus Learning Edition 2026 on 2026-11-29. Mid-height hoop bending is 1.40% below the ring solution with pressure stiffening, and membrane 0.27% below. See [abaqus-benchmark](abaqus-benchmark/README.md#ovalized-cylinder).
 
 ## 3. Build methods that share calculations
 
